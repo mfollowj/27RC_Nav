@@ -9,6 +9,7 @@
 #include <gazebo/sensors/RaySensor.hh>
 #include <gazebo/transport/Node.hh>
 #include <chrono>
+#include <stdexcept>
 #include "ros2_livox/livox_points_plugin.h"
 #include "ros2_livox/csv_reader.hpp"
 #include "ros2_livox/livox_ode_multiray_shape.h"
@@ -49,9 +50,18 @@ namespace gazebo
         std::string file_name = sdf->Get<std::string>("csv_file_name");
         RCLCPP_INFO(rclcpp::get_logger("LivoxPointsPlugin"), "load csv file name: %s", file_name.c_str());
         if (!CsvReader::ReadCsvFile(file_name, datas))
-        {   
-            RCLCPP_INFO(rclcpp::get_logger("LivoxPointsPlugin"), "cannot get csv file! %s will return !", file_name.c_str());
-            return;
+        {
+            // 这个 CSV 是仿真的扫描图案；缺文件时插件以前只是"静默返回"，
+            // gzserver 照常启动、RViz 里只剩车没有点云，很难排查。
+            // 现在直接报错并抛异常，让 launch 立刻失败。
+            RCLCPP_FATAL(rclcpp::get_logger("LivoxPointsPlugin"),
+                         "无法读取 Livox 扫描图案 CSV：%s\n"
+                         "  仿真雷达不会出任何点云（仿真里只有车、没有雷达）。\n"
+                         "  该文件应随仓库提供：src/ros2_livox_simulation/scan_mode/mid360.csv；\n"
+                         "  若工作区是从旧版本升级/软链接失效，请重新执行 ./build.sh nav 安装该目录。",
+                         file_name.c_str());
+            throw std::runtime_error(
+                "LivoxPointsPlugin: cannot read scan-pattern csv: " + file_name);
         }
         sdfPtr = sdf;
         auto rayElem = sdfPtr->GetElement("ray");

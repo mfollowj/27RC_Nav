@@ -48,7 +48,9 @@ target_link_libraries(ros2_livox
     Boost::chrono
 )
 
-# scan_mode/mid360.csv 是指向 SCURC_Nav_Sim 源码目录的软链接（20MB，不重复拷贝）
+# scan_mode/mid360.csv 是仿真雷达的扫描图案（16.8MB 实体文件，随仓库提供）。
+# 早期版本这里是指向 SCURC_Nav_Sim 的软链接：换机器后断链会让仿真"只有车、没有雷达"，
+# 且 gazebo 不报错。插件现已改为读不到 CSV 就直接抛错。
 ament_auto_package(
   INSTALL_TO_SHARE
   scan_mode

@@ -65,12 +65,19 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 wait_topic() {
-    local topic="$1" total="${2:-30}"
-    if timeout "${total}" ros2 topic echo "${topic}" --once \
-            --qos-reliability best_effort >/dev/null 2>&1; then
-        echo "      ${topic} 已收到数据"
-        return 0
-    fi
+    local topic="$1" total="${2:-30}" waited=0
+    # 发布者还没广播话题时，ros2 topic echo 会立刻以
+    # "Could not determine the type for the passed topic" 退出，
+    # 单次 timeout 等于瞬间失败，所以这里必须轮询。
+    while [ "${waited}" -lt "${total}" ]; do
+        if timeout 5 ros2 topic echo "${topic}" --once \
+                --qos-reliability best_effort >/dev/null 2>&1; then
+            echo "      ${topic} 已收到数据（等了 ${waited}s）"
+            return 0
+        fi
+        sleep 2
+        waited=$((waited + 2))
+    done
     return 1
 }
 
@@ -102,7 +109,10 @@ if ! wait_topic /livox/lidar 40; then
 fi
 wait_topic /livox/imu 20 || { echo '[error] /livox/imu 无数据。' >&2; exit 1; }
 
-echo '[2/4] FAST-LIVO2（原始 /livox/imu，config/livo_mid360.yaml）'
+# 安装姿态（robot/config/lidar_mount.yaml）：倒装时 launch 会起 imu_mount 补偿，
+# 这里先把当前角度打出来，方便和实车核对。
+MOUNT_INFO="$(python3 "${ROOT}/robot/launch/lidar_mount.py" 2>/dev/null | head -1)"
+echo "[2/4] FAST-LIVO2（config/livo_mid360.yaml）${MOUNT_INFO:+ | ${MOUNT_INFO}}"
 setsid ros2 launch "${ROOT}/robot/launch/real_mapping.launch.py" \
     livox_driver:=false record_traj:=false map_accum:=false \
     rviz:="$( [ "${RVIZ}" = 1 ] && echo true || echo false )" \
@@ -122,7 +132,13 @@ setsid ros2 launch mcu_bridge mcu_bridge.launch.py \
 PIDS+=("$!")
 
 echo '[4/4] 状态（当前位姿不应为 NONE）'
-timeout 15 ros2 topic echo /mcu_bridge/status --once --field data
+# mcu_bridge 刚 launch 时话题还没广播，单次 echo 会立刻失败；
+# 这里等它就绪，且失败只告警——不能因为一行状态把整个栈拆掉（set -e）。
+if wait_topic /mcu_bridge/status 15; then
+    timeout 10 ros2 topic echo /mcu_bridge/status --once --field data || true
+else
+    echo '[warn] /mcu_bridge/status 暂未就绪（串口未上线？），不影响其余节点。'
+fi
 echo '日志：/tmp/robot_driver.log /tmp/robot_lio.log /tmp/robot_mcu.log'
 echo "本机可运行 ./rviz_robot.sh；Fixed Frame=odom，ROS_DOMAIN_ID=${ROS_DOMAIN_ID}。"
 echo 'Ctrl-C 停止本次启动的全部进程。'

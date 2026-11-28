@@ -8,8 +8,8 @@
     * FAST-LIVO2 收到"稳定的新位姿且与已生效位姿差得够多"时，**把 odom 归零并
       用先验图重建体素地图**（need_map_reinit），所以 LIO 自己也能被拉回来。
 
-数据流：
-    livox 驱动 -> /livox/lidar ─┬-> livox_preprocess -> /livox/lidar_filtered -> fastlivo_mapping
+数据流（雷达点云不抽稀，原始 CustomMsg 直连）：
+    livox 驱动 -> /livox/lidar ─┬-> fastlivo_mapping
                                 └-> teaser_gicp_node -> /icp_result (map←livox)
                                                               │
                                           reloc_bridge  P = S·E⁻¹ (map←base)
@@ -23,15 +23,22 @@
     ./real_reloc.sh nav2:=true map:=robot/maps/prior_costmap.yaml   # 需要导航时
 """
 import os
+import sys
 
 from launch import LaunchDescription
 from launch.actions import (DeclareLaunchArgument, ExecuteProcess,
-                            IncludeLaunchDescription, SetEnvironmentVariable,
-                            TimerAction)
-from launch.conditions import IfCondition
+                            IncludeLaunchDescription, LogInfo,
+                            SetEnvironmentVariable, TimerAction)
+from launch.conditions import IfCondition, UnlessCondition
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
+
+# 雷达安装姿态的唯一来源（robot/config/lidar_mount.yaml），见该文件头部说明。
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from lidar_mount import resolve as resolve_lidar_mount  # noqa: E402
+
+MOUNT = resolve_lidar_mount()
 
 REAL_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SCRIPTS = os.path.join(REAL_DIR, 'scripts')
@@ -49,13 +56,10 @@ RVIZ_CFG = os.path.join(REAL_DIR, 'rviz', 'real_reloc.rviz')
 
 def generate_launch_description():
     livox_driver = LaunchConfiguration('livox_driver')
-    preprocess = LaunchConfiguration('preprocess')
     rviz = LaunchConfiguration('rviz')
     nav2 = LaunchConfiguration('nav2')
-    raw_topic = LaunchConfiguration('raw_topic')
-    filtered_topic = LaunchConfiguration('filtered_topic')
-    points_per_frame = LaunchConfiguration('points_per_frame')
-    rate = LaunchConfiguration('rate')
+    reloc_once = LaunchConfiguration('reloc_once')
+    lid_topic = LaunchConfiguration('lid_topic')
     map_path = LaunchConfiguration('map_path')
     map_frame = LaunchConfiguration('map_frame')
     nav2_map = LaunchConfiguration('map')
@@ -77,20 +81,20 @@ def generate_launch_description():
     declare = [
         DeclareLaunchArgument('livox_driver', default_value='true',
                               description='是否由本 launch 拉起 livox_ros_driver2'),
-        DeclareLaunchArgument('preprocess', default_value='true'),
         DeclareLaunchArgument('rviz', default_value='false'),
         DeclareLaunchArgument('nav2', default_value='false',
                               description='是否顺带起 Nav2（需要 2D 图；本阶段默认关）'),
+        DeclareLaunchArgument('reloc_once', default_value='false',
+                              description='true = 只接受第一次稳定重定位，之后 map->odom '
+                                          '保持不变（开机对齐一次，后续交给 FAST-LIVO2）'),
         DeclareLaunchArgument('map_path', default_value=os.path.join(MAPS, 'prior_map.pcd'),
                               description='先验 3D 点云（重定位与 LIO 共用同一份）'),
         DeclareLaunchArgument('map_frame', default_value='map'),
         DeclareLaunchArgument('map', default_value=os.path.join(MAPS, 'prior_costmap.yaml')),
         DeclareLaunchArgument('params_file',
                               default_value=os.path.join(CONFIG, 'nav2_real.yaml')),
-        DeclareLaunchArgument('raw_topic', default_value='/livox/lidar'),
-        DeclareLaunchArgument('filtered_topic', default_value='/livox/lidar_filtered'),
-        DeclareLaunchArgument('points_per_frame', default_value='4000'),
-        DeclareLaunchArgument('rate', default_value='15.0'),
+        DeclareLaunchArgument('lid_topic', default_value='/livox/lidar',
+                              description='喂给 FAST-LIVO2 / 重定位节点的雷达话题（CustomMsg 原始数据）'),
         DeclareLaunchArgument('map_config', default_value=SHARED_LIVO_CONFIG,
                               description='real/sim 共用参数（config/livo_mid360.yaml）'),
         DeclareLaunchArgument('camera_config',
@@ -118,13 +122,6 @@ def generate_launch_description():
         condition=IfCondition(livox_driver),
     )
 
-    pre = ExecuteProcess(
-        output='screen', condition=IfCondition(preprocess),
-        cmd=['python3', os.path.join(SCRIPTS, 'livox_preprocess.py'),
-             '--in-topic', raw_topic, '--out-topic', filtered_topic,
-             '--points-per-frame', points_per_frame, '--rate', rate],
-    )
-
     # FAST-LIVO2：先验图跟踪模式；locate_in_prior_map 会等 /relocalization_result
     livo = Node(
         package='fast_livo', executable='fastlivo_mapping', name='laserMapping',
@@ -135,7 +132,23 @@ def generate_launch_description():
                     {'allow_map_reinit': True},
                     {'map_reinit_trans_thre': reinit_trans},
                     {'map_reinit_rot_thre': reinit_rot},
-                    {'common': {'lid_topic': filtered_topic}}],
+                    # 倒装时 imu_topic 换成 /livox/imu_mount；extrinsic 取"正装等效"值
+                    {'common': {'lid_topic': lid_topic,
+                                'imu_topic': MOUNT['imu_topic']}},
+                    {'extrin_calib': {'extrinsic_R': MOUNT['R'],
+                                      'extrinsic_T': MOUNT['T']}}],
+    )
+
+    # 倒装补偿：把 IMU 转到"正装等效"（正装时不启动，LIO 直接用 /livox/imu）
+    imu_relay = ExecuteProcess(
+        output='screen',
+        cmd=['python3', os.path.join(SCRIPTS, 'imu_mount.py'),
+             '--ros-args',
+             '-p', 'roll_deg:=%.6f' % MOUNT['rpy_deg'][0],
+             '-p', 'pitch_deg:=%.6f' % MOUNT['rpy_deg'][1],
+             '-p', 'yaw_deg:=%.6f' % MOUNT['rpy_deg'][2],
+             '-p', 'input_topic:=/livox/imu',
+             '-p', 'output_topic:=%s' % MOUNT['imu_topic']],
     )
 
     # 6-DOF 全局重定位：直接吃原始 CustomMsg（与 odom 无关）
@@ -152,23 +165,29 @@ def generate_launch_description():
                      'publish_after_converged': publish_after}],
     )
 
-    bridge = ExecuteProcess(
-        output='screen',
-        cmd=['python3', os.path.join(SCRIPTS, 'reloc_bridge.py'),
-             '--map-frame', map_frame,
-             '--stable-count', stable_count,
-             '--stable-trans', stable_trans,
-             '--stable-rot', stable_rot,
-             '--min-change-trans', min_change_trans,
-             '--min-change-rot', min_change_rot],
+    # 连续重定位版（默认）与一次性对齐版（reloc_once:=true）二选一。
+    # 一次性版：第一次稳定重定位后 map->odom 冻结，后续交给 FAST-LIVO2 先验图跟踪。
+    bridge_cmd = ['python3', os.path.join(SCRIPTS, 'reloc_bridge.py'),
+                  '--map-frame', map_frame,
+                  '--stable-count', stable_count,
+                  '--stable-trans', stable_trans,
+                  '--stable-rot', stable_rot,
+                  '--min-change-trans', min_change_trans,
+                  '--min-change-rot', min_change_rot] + MOUNT['bridge_args']
+    bridge_once = ExecuteProcess(
+        output='screen', condition=IfCondition(reloc_once),
+        cmd=bridge_cmd + ['--once'],
+    )
+    bridge_cont = ExecuteProcess(
+        output='screen', condition=UnlessCondition(reloc_once),
+        cmd=bridge_cmd,
     )
 
     livox_tf = Node(
         package='tf2_ros', executable='static_transform_publisher', name='livox_tf',
         output='log',
-        arguments=['--x', '-0.011', '--y', '-0.02329', '--z', '0.04412',
-                   '--roll', '0', '--pitch', '0', '--yaw', '0',
-                   '--frame-id', 'base_link', '--child-frame-id', 'livox_frame'],
+        arguments=MOUNT['tf_args'] + ['--frame-id', 'base_link',
+                                      '--child-frame-id', 'livox_frame'],
         parameters=[{'use_sim_time': False}],
     )
 
@@ -197,10 +216,13 @@ def generate_launch_description():
         ':'.join(lib_dirs + [os.environ.get('LD_LIBRARY_PATH', '')])))
     for a in declare:
         ld.add_action(a)
+    ld.add_action(LogInfo(msg='[livox] 雷达安装姿态：' + MOUNT['summary']))
     ld.add_action(driver)
-    ld.add_action(pre)
+    if not MOUNT['identity']:
+        ld.add_action(imu_relay)     # 倒装补偿：必须先于 LIO 起来
     ld.add_action(teaser)            # 先起重定位，LIO 在等它
-    ld.add_action(bridge)
+    ld.add_action(bridge_once)
+    ld.add_action(bridge_cont)
     ld.add_action(livox_tf)
     ld.add_action(TimerAction(period=lio_delay, actions=[livo]))
     ld.add_action(rviz_node)

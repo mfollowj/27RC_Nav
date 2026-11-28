@@ -3,7 +3,7 @@
 """阶段 B：真机先验地图定位 + 重定位 + Nav2 导航
 
 数据流（主路径，默认 track_prior:=false）：
-    livox_ros_driver2 -> /livox/lidar -> livox_preprocess.py -> /livox/lidar_filtered
+    livox_ros_driver2 -> /livox/lidar（原始 CustomMsg，不抽稀）
       -> fastlivo_mapping（纯 LIO：只发 odom->base_link，不碰先验图）
            -> /cloud_registered（odom 系点云）, /aft_mapped_to_init
       -> prior_map_localizer.py
@@ -36,15 +36,22 @@
     ros2 launch ... nav2:=false rviz:=true
 """
 import os
+import sys
 
 from launch import LaunchDescription
 from launch.actions import (DeclareLaunchArgument, ExecuteProcess,
-                            IncludeLaunchDescription, SetEnvironmentVariable,
-                            TimerAction)
+                            IncludeLaunchDescription, LogInfo,
+                            SetEnvironmentVariable, TimerAction)
 from launch.conditions import IfCondition
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration, PythonExpression
 from launch_ros.actions import Node
+
+# 雷达安装姿态的唯一来源（robot/config/lidar_mount.yaml），见该文件头部说明。
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from lidar_mount import resolve as resolve_lidar_mount  # noqa: E402
+
+MOUNT = resolve_lidar_mount()
 
 REAL_TEST_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SCRIPTS = os.path.join(REAL_TEST_DIR, 'scripts')
@@ -63,7 +70,6 @@ RVIZ_CFG = os.path.join(REAL_TEST_DIR, 'rviz', 'real_nav.rviz')
 def generate_launch_description():
     front_end = LaunchConfiguration('front_end')
     livox_driver = LaunchConfiguration('livox_driver')
-    preprocess = LaunchConfiguration('preprocess')
     track_prior = LaunchConfiguration('track_prior')
     nav2 = LaunchConfiguration('nav2')
     rviz = LaunchConfiguration('rviz')
@@ -77,19 +83,15 @@ def generate_launch_description():
     min_score = LaunchConfiguration('min_score')
     nav2_timeout = LaunchConfiguration('nav2_timeout')
     use_sim_time = LaunchConfiguration('use_sim_time')
-    raw_topic = LaunchConfiguration('raw_topic')
-    filtered_topic = LaunchConfiguration('filtered_topic')
-    points_per_frame = LaunchConfiguration('points_per_frame')
-    rate = LaunchConfiguration('rate')
+    lid_topic = LaunchConfiguration('lid_topic')
     map_config = LaunchConfiguration('map_config')
     locate_config = LaunchConfiguration('locate_config')
     camera_config = LaunchConfiguration('camera_config')
 
     declare = [
         DeclareLaunchArgument('front_end', default_value='true',
-                              description='true=本 launch 也起雷达抽稀和 LIO；false=LIO 已在别处跑'),
+                              description='true=本 launch 也起 LIO；false=LIO 已在别处跑'),
         DeclareLaunchArgument('livox_driver', default_value='false'),
-        DeclareLaunchArgument('preprocess', default_value='true'),
         DeclareLaunchArgument('track_prior', default_value='false',
                               description='true=用 FAST-LIVO2 自带的先验图跟踪（可选路径）'),
         DeclareLaunchArgument('nav2', default_value='true'),
@@ -117,10 +119,8 @@ def generate_launch_description():
                               description='Nav2 单轮等待激活的最长时间（秒）'),
         DeclareLaunchArgument('use_sim_time', default_value='false',
                               description='真机 false；跑仿真自测给 true'),
-        DeclareLaunchArgument('raw_topic', default_value='/livox/lidar'),
-        DeclareLaunchArgument('filtered_topic', default_value='/livox/lidar_filtered'),
-        DeclareLaunchArgument('points_per_frame', default_value='4000'),
-        DeclareLaunchArgument('rate', default_value='15.0'),
+        DeclareLaunchArgument('lid_topic', default_value='/livox/lidar',
+                              description='喂给 FAST-LIVO2 的雷达话题（CustomMsg 原始数据）'),
         DeclareLaunchArgument('map_config', default_value=SHARED_LIVO_CONFIG,
                               description='real/sim 共用参数（config/livo_mid360.yaml）'),
         DeclareLaunchArgument('locate_config', default_value=SHARED_LIVO_CONFIG,
@@ -130,32 +130,23 @@ def generate_launch_description():
                               default_value=SHARED_CAMERA_CONFIG),
     ]
 
-    # front_end 同时管住"抽稀 + LIO"两个节点：LIO 已经在别的终端跑的时候，
+    # front_end 管住 LIO 节点：LIO 已经在别的终端跑的时候，
     # front_end:=false 不能又起第二个 fastlivo_mapping（两个节点抢同一个话题）。
     # 本 launch 用 ExecuteProcess 跑 rclpy 脚本，必须显式把 use_sim_time 传进去
     # （真机上是 false，跑仿真验证时必须给 true，否则时间戳一个是墙上时钟一个是 /clock）
     clk = ['--ros-args', '-p', ['use_sim_time:=', use_sim_time]]
 
-    do_pre = PythonExpression(["'", front_end, "' == 'true' and '", preprocess, "' == 'true'"])
     do_lio = PythonExpression(["'", front_end, "' == 'true' and '", track_prior, "' == 'false'"])
     do_track = PythonExpression(["'", front_end, "' == 'true' and '", track_prior, "' == 'true'"])
     do_locate = PythonExpression(["'", track_prior, "' == 'false'"])
     do_seed = PythonExpression(["'", track_prior, "' == 'true'"])
 
-    # ---------------- 前端：雷达驱动（可选）+ 抽稀 + LIO ----------------
+    # ---------------- 前端：雷达驱动（可选）+ LIO ----------------
     # 用自己的驱动 launch（host_net_info / lidar IP 都对得上本机与这台雷达）
     driver = IncludeLaunchDescription(
         PythonLaunchDescriptionSource(
             os.path.join(LAUNCH, 'real_livox_driver.launch.py')),
         condition=IfCondition(livox_driver),
-    )
-
-    pre = ExecuteProcess(
-        output='screen',
-        condition=IfCondition(do_pre),
-        cmd=['python3', os.path.join(SCRIPTS, 'livox_preprocess.py'),
-             '--in-topic', raw_topic, '--out-topic', filtered_topic,
-             '--points-per-frame', points_per_frame, '--rate', rate] + clk,
     )
 
     # 主路径：纯 LIO（不碰先验图），odom->base_link 由它负责
@@ -164,7 +155,10 @@ def generate_launch_description():
         output='screen', condition=IfCondition(do_lio),
         parameters=[map_config, camera_config,
                     {'locate_in_prior_map': False},
-                    {'common': {'lid_topic': filtered_topic}}],
+                    {'common': {'lid_topic': lid_topic,
+                                'imu_topic': MOUNT['imu_topic']}},
+                    {'extrin_calib': {'extrinsic_R': MOUNT['R'],
+                                      'extrinsic_T': MOUNT['T']}}],
     )
 
     # 可选路径：把先验点云地图灌进 FAST-LIVO2 的体素地图做跟踪
@@ -174,7 +168,22 @@ def generate_launch_description():
         parameters=[locate_config, camera_config,
                     {'locate_in_prior_map': True},
                     {'prior_map_path': prior_map},
-                    {'common': {'lid_topic': filtered_topic}}],
+                    {'common': {'lid_topic': lid_topic,
+                                'imu_topic': MOUNT['imu_topic']}},
+                    {'extrin_calib': {'extrinsic_R': MOUNT['R'],
+                                      'extrinsic_T': MOUNT['T']}}],
+    )
+
+    # 倒装补偿：把 IMU 转到"正装等效"（正装时不启动，LIO 直接用 /livox/imu）
+    imu_relay = ExecuteProcess(
+        output='screen',
+        cmd=['python3', os.path.join(SCRIPTS, 'imu_mount.py'),
+             '--ros-args',
+             '-p', 'roll_deg:=%.6f' % MOUNT['rpy_deg'][0],
+             '-p', 'pitch_deg:=%.6f' % MOUNT['rpy_deg'][1],
+             '-p', 'yaw_deg:=%.6f' % MOUNT['rpy_deg'][2],
+             '-p', 'input_topic:=/livox/imu',
+             '-p', 'output_topic:=%s' % MOUNT['imu_topic']],
     )
 
     # ---------------- 重定位：map->odom ----------------
@@ -232,12 +241,12 @@ def generate_launch_description():
     )
 
     # 静态 TF base_link -> livox_frame（只为 RViz 能显示雷达点云，不参与 LIO 计算）
+    # 位姿来自 robot/config/lidar_mount.yaml：倒装时就是 roll=180°
     livox_tf = Node(
         package='tf2_ros', executable='static_transform_publisher', name='livox_tf',
         output='log', condition=IfCondition(pub_livox_tf),
-        arguments=['--x', '-0.011', '--y', '-0.02329', '--z', '0.04412',
-                   '--roll', '0', '--pitch', '0', '--yaw', '0',
-                   '--frame-id', 'base_link', '--child-frame-id', 'livox_frame'],
+        arguments=MOUNT['tf_args'] + ['--frame-id', 'base_link',
+                                      '--child-frame-id', 'livox_frame'],
     )
 
     rviz_node = Node(
@@ -248,11 +257,13 @@ def generate_launch_description():
     ld = LaunchDescription()
     for a in declare:
         ld.add_action(a)
+    ld.add_action(LogInfo(msg='[livox] 雷达安装姿态：' + MOUNT['summary']))
     # 让被守护的 real_nav2_only.launch.py（纯字面量命令、不能带 ":=" 参数）
     # 也能拿到用户指定的先验代价地图
     ld.add_action(SetEnvironmentVariable('REAL_TEST_MAP', costmap))
     ld.add_action(driver)
-    ld.add_action(pre)
+    if not MOUNT['identity']:
+        ld.add_action(imu_relay)     # 倒装补偿：必须先于 LIO 起来
     ld.add_action(TimerAction(period=3.0, actions=[livo_lio, livo_track]))
     ld.add_action(TimerAction(period=8.0, actions=[localizer, seed, reloc_tf]))
     ld.add_action(TimerAction(period=25.0, actions=[nav]))

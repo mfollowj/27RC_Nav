@@ -27,7 +27,8 @@ Fortress 的 BR／TR 双车场景位于 `simulation/`，直接由 `./sim_robots.
 | Fortress 双车出生点与场景组合 | [generate_dual_robots.py](../simulation/worlds/cn_v3_draft/generate_dual_robots.py) | 重新生成双车 world，再用 `./sim_robots.sh` 检查初态 |
 | 真机 LiDAR–IMU 标定、LIO 滤波与地图参数 | [config/livo_mid360.yaml](../config/livo_mid360.yaml) | real／sim 共用；平台差异由各 launch 覆盖 |
 | 雷达网络与发布配置 | [mid360_config.json](../robot/config/mid360_config.json)、[real_livox_driver.launch.py](../robot/launch/real_livox_driver.launch.py) | `host_ip`／`lidar_ip` 可覆盖，运行 `check_lidar.sh` 看真实数据 |
-| 点云抽稀、距离与高度过滤 | [livox_preprocess.py](../robot/scripts/livox_preprocess.py)，以及调用它的 launch 参数 | 检查原始／过滤话题频率与保留点数 |
+| 雷达安装姿态（倒装/换雷达） | [lidar_mount.yaml](../robot/config/lidar_mount.yaml)、[lidar_mount.py](../robot/launch/lidar_mount.py)、[imu_mount.py](../robot/scripts/imu_mount.py) | 只改 yaml 的 `mount_rpy_deg`；launch 自动同步外参、IMU、TF 与 `reloc_bridge` |
+| 点云降采样与距离过滤 | `config/livo_mid360.yaml` 的 `preprocess.point_filter_num` / `blind` | 改点数先确认帧率与 CPU |
 | 重定位搜索、配准或消息输出 | [teaser_gicp_node.cpp](../src/relocalization/src/teaser_gicp_node.cpp) | `map_voxel`、`teaser_inlier` 等由启动入口传入 |
 | 采纳定位、更新 map→odom、触发 LIO 恢复 | [reloc_bridge.py](../robot/scripts/reloc_bridge.py) | 对照 `/icp_result`、`/relocalization_result`、`/reloc_status` 与 TF |
 | 仿真路径规划、速度、代价地图 | [nav2_omni_params.yaml](../src/rc_field_nav/config/nav2_omni_params.yaml) | `./sim_nav.sh params_file:=...`；短目标与避障场景 |
@@ -67,7 +68,7 @@ LiDAR–IMU 的 `extrinsic_T/R` 与 base_link→LiDAR 的安装 TF 表达不同�
 | 数据或变换 | 来源 | 使用者／含义 |
 | --- | --- | --- |
 | `/livox/lidar`、`/livox/imu` | 真机驱动或 Gazebo 插件 | LiDAR CustomMsg 与原始 IMU |
-| `/livox/lidar_filtered` | `livox_preprocess.py` | FAST-LIVO2 输入 |
+| `/livox/lidar` | `livox_ros_driver2` | FAST-LIVO2 输入（原始 CustomMsg，逐点 offset_time） |
 | `/aft_mapped_to_init`、`/cloud_registered` | FAST-LIVO2 | 局部里程计与配准点云；串口桥使用该里程计 |
 | `/icp_result` | `teaser_gicp_node` | 配准结果交给 bridge 处理 |
 | `/relocalization_result`、`/reloc_status` | `reloc_bridge.py` | LIO 重定位输入与运行状态 |

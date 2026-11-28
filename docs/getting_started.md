@@ -56,11 +56,12 @@ ros2 pkg prefix mcu_bridge
 
 1. 终端 A：`./sim_map.sh`。无图形界面时使用 `./sim_map.sh gui:=false rviz:=false`。
 2. 终端 B：`./sim_teleop.sh`，缓慢覆盖准备导航的区域。每个方向都观察点云与位姿是否一致。
-3. 保持 A 运行，在终端 C 执行 `./sim_save_map.sh`，保存默认名 `prior`。确认点云、轨迹、栅格 YAML／图像已经保存，再用 Ctrl-C 停止 A、B。
+3. 覆盖完成后在终端 A **Ctrl-C**：FAST-LIVO2 退出时把整张图写到 `third_party/fast_livo/Log/PCD/all_raw_points.pcd`（与 getting_relocal 一致），**随后脚本自动**降采样、生成轨迹与 2D 图、跑体检。
+4. 想换名字或只重做加工时再用 `./sim_save_map.sh`；`--no-save` 可关闭自动加工。
 
 随后运行 `./sim_nav.sh`。在 RViz 中观察地图与点云对齐，等待重定位被采纳，再在图内选择可通行的短距离目标。导航验证要同时查看目标结果、机器人实际运动和定位变化。
 
-仿真地图默认保存在已安装包的 `share/rc_field_nav/maps`；`sim_nav.sh` 的选择规则与显式地图命令见 [地图与场地更新](maps.md)。保存地图时保持建图节点运行，因为累积点云在内存中。
+仿真地图默认保存在已安装包的 `share/rc_field_nav/maps`；`sim_nav.sh` 的选择规则与显式地图命令见 [地图与场地更新](maps.md)。**存图必须在建图结束之后**：累积点云在 LIO 进程内存里，退出时才落盘；`./sim_save_map.sh` 在 LIO 还在跑时会提示你先生 Ctrl-C。
 
 ### 使用国内 V3 征求意见稿场地
 
@@ -68,7 +69,7 @@ ros2 pkg prefix mcu_bridge
 
 ```bash
 ./sim_map.sh field:=cn_v3_draft
-# 另一终端遥控覆盖后，保持建图运行再存图
+# 另一终端遥控覆盖后，在终端 A Ctrl-C 结束建图，再存图
 ./sim_save_map.sh cn_v3_draft
 ```
 
@@ -85,25 +86,47 @@ MAPS="$(ros2 pkg prefix rc_field_nav)/share/rc_field_nav/maps"
 
 ## 4. 真机先确认雷达与 LIO
 
-Mid-360 的 IP 配置位于 [mid360_config.json](../robot/config/mid360_config.json)。真机驱动 launch 可根据雷达所在网段选择本机网卡 IP，必要时显式传入 `host_ip`、`lidar_ip`。将网卡配置到正确网段后再启动驱动。
+Mid-360 的 IP 配置位于 [mid360_config.json](../robot/config/mid360_config.json)（2026-11-28 换雷达后为 `192.168.1.126`）。真机驱动 launch 会根据雷达所在网段自动选本机网卡 IP，必要时显式传入 `host_ip`、`lidar_ip`：
 
 ```bash
 source env.sh
 ros2 launch "$PWD/robot/launch/real_livox_driver.launch.py" \
-  host_ip:=192.168.1.50 lidar_ip:=192.168.1.126
+  host_ip:=192.168.1.100 lidar_ip:=192.168.1.126
 ```
 
-以上地址来自仓库现有配置，换雷达或网卡时填写实物地址。另一个终端运行 `./check_lidar.sh`，确认 `/livox/lidar` 和 `/livox/imu` 持续发布、时间戳正常，再停止独立驱动并进入建图或导航入口。
+地址以实物为准：先 `ping 192.168.1.xxx` 确认雷达在线，再用 `ip -4 -o addr show` 找同网段的本机网卡地址。json 里的雷达 IP 失效时驱动**不会报错**，只会不发布 `/livox/lidar`、`/livox/imu`（`ros2 node list` 有 `livox_lidar_publisher`，但 `ros2 topic info /livox/lidar` 显示 0 个发布者），看起来就像"雷达拉不起来"。launch 会先 ping 配置地址，不通就按正在推流的源地址自动纠正并打印提示；若仍不行，按下面确认。
 
-当前共用 YAML 订阅原始 `/livox/imu`，`extrinsic_R` 为单位阵；不要根据旧部署记录额外启动 IMU 翻转。雷达安装变化时重新核对外参和静止重力方向，修改位置见 [源码索引](source_index.md)。
+另一个终端运行 `./check_lidar.sh`，确认 `/livox/lidar` 和 `/livox/imu` 持续发布、时间戳正常，再停止独立驱动并进入建图或导航入口。
+
+### 雷达倒装（上下颠倒）
+
+外观或支架把雷达翻过来装时，点云和内置 IMU **一起**翻。FAST-LIVO2 用前 N 帧加速度定重力，倒装会让它把世界系整个建反（地图 z 朝下，和先验图对不上），所以安装角只在一个地方配：
+
+[robot/config/lidar_mount.yaml](../robot/config/lidar_mount.yaml)
+
+```yaml
+mount_rpy_deg: [180.0, 0.0, 0.0]   # 器件系 -> base_link；上下颠倒 = 绕车头轴 180°
+```
+
+真机 launch 读这一处，自动同步四处：FAST-LIVO2 的 `extrinsic_R/T`、IMU 补偿节点（`/livox/imu` → `/livox/imu_mount`）、`base_link→livox_frame` 静态 TF、`reloc_bridge` 的 `--ext-*`。正装填 `[0,0,0]`，此时不启动补偿节点。**改完不需要重新编译**，重启真机栈即可。
+
+自检（`./start_robot.sh` 会打印当前安装角）：
+
+```bash
+source env.sh
+ros2 topic echo --once /livox/imu_mount --field linear_acceleration   # 静止 acc_z ≈ +1.0 g
+ros2 topic echo --once /aft_mapped_to_init --field pose.pose.position # 往前推车，x 应增大
+```
+
+`acc_z < 0.5` 说明倒装方向填错（`roll` 与 `pitch` 弄反），此时地图仍能建，但车的"前/后"会转 180°。
 
 ## 5. 选择真机运行方式
 
 ### 先验图导航
 
-1. `./real_map.sh` 建图，固定雷达，慢速覆盖需要定位和导航的区域。
-2. 保持建图运行，执行 `./real_save_map.sh --imu-height 0.30`。`0.30` 是例子，填写实测 IMU 离地高度，单位为米。
-3. 停止建图，执行 `./real_reloc.sh rviz:=true`，观察 `/reloc_status`、点云与先验图是否对齐。
+1. `RC_IMU_HEIGHT=0.30 ./real_map.sh` 建图（高度填实测 IMU 离地值，单位米），固定雷达，慢速覆盖需要定位和导航的区域。
+2. **Ctrl-C 结束建图**：FAST-LIVO2 退出时把整张图写到 `third_party/fast_livo/Log/PCD/all_raw_points.pcd`（与 getting_relocal 一致），**随后脚本自动**降采样 + 生成轨迹 + 2D 代价地图 + meta + 体检，等价于原来的 `./real_save_map.sh --imu-height 0.30`。
+3. 执行 `./real_reloc.sh rviz:=true`，观察 `/reloc_status`、点云与先验图是否对齐。
 4. 完成定位验证后，停止定位入口，再执行 `./real_nav.sh` 启动带 Nav2 的链路。
 
 `real_nav.sh` 输出 `/cmd_vel`。真机默认位置串口桥没有随该脚本启动；实际底盘需接通对应电控速度链路。若采用 `mcu_bridge` 的可选速度帧，先与电控核对协议并确保串口只由一个进程写入。

@@ -1,0 +1,32 @@
+# ============================================================================
+#  雷达安装姿态 —— 器件系(livox_frame) -> 车体系(base_link)
+# ============================================================================
+#  真机专用（仿真不需要，仿真在 urdf/launch 里自己给外参）。
+#  改这一处，实时链路的四个地方会同时跟着变（都由 robot/launch/lidar_mount.py 读）：
+#    1) FAST-LIVO2 的 extrin_calib.extrinsic_R / extrinsic_T
+#    2) IMU 旋转节点 imu_mount.py：/livox/imu -> /livox/imu_mount
+#    3) 静态 TF base_link -> livox_frame
+#    4) reloc_bridge 的 --ext-roll/--ext-pitch/--ext-yaw/--ext-x/--ext-y/--ext-z
+#
+#  为什么需要这个文件
+#  ------------------
+#  Mid-360 的 LiDAR 和 IMU 在同一个壳体里（出厂标定 extrinsic_R≈单位阵）。整只雷达
+#  翻转安装时，点云和 IMU **一起**翻，`extrinsic_R` 本身没变；但 FAST-LIVO2 的
+#  IMU_init 是用前 N 帧加速度均值定重力的：
+#      state.gravity = -mean_acc / |mean_acc| * G，且 rot_end = I
+#  正装时 mean_acc≈(0,0,+1g) -> gravity=(0,0,-G)，世界系竖直；
+#  倒装时 mean_acc≈(0,0,-1g) -> gravity=(0,0,+G)，**世界系整体倒过来**（地图 z 向下、
+#  和先验图/重定位对不上）。所以必须把 IMU 和点云一起转回"正装等效"。
+#
+#  字段
+#  ----
+#  mount_rpy_deg : 器件系 -> 车体系 的安装角，单位 **度**，顺序 R = Rz(yaw)·Ry(pitch)·Rx(roll)
+#                  · 正装                 -> [0, 0, 0]
+#                  · 上下颠倒(绕车头轴翻) -> [180, 0, 0]   ← 2026-11-28 换新雷达后的实车状态
+#                  · 前后对调(绕横轴翻)   -> [0, 180, 0]
+#                  翻错轴不会报警，但 robot 的"前/后"会被转 180°（车往前走里程计 x 变小）。
+#                  上线后先按 docs/getting_started.md 里"倒装雷达自检"确认一次。
+#  extrinsic_t_m : LiDAR 原点在 IMU 系下的平移（Mid-360 出厂值，换同型号雷达一般不变；
+#                  做过联合标定就把标定值填进来）。会按上面的旋转一起转到车体系。
+mount_rpy_deg: [180.0, 0.0, 0.0]
+extrinsic_t_m: [-0.011, -0.02329, 0.04412]

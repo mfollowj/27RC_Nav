@@ -168,7 +168,11 @@ class RelocBridge(Node):
         self.a = a
 
         # E = base ← livox（静态外参）
-        R = euler_to_R(a.ext_roll, a.ext_pitch, a.ext_yaw)
+        # ★ --ext-roll/pitch/yaw 按命令行帮助里的单位是**度**，这里统一转成弧度再算矩阵。
+        #   以前直接把度数当弧度用，只有 0 时才不出错（倒装 roll=180° 会算成 180 rad）。
+        R = euler_to_R(math.radians(a.ext_roll),
+                       math.radians(a.ext_pitch),
+                       math.radians(a.ext_yaw))
         self.T_base_lidar = [
             [R[0][0], R[0][1], R[0][2], a.ext_x],
             [R[1][0], R[1][1], R[1][2], a.ext_y],
@@ -234,6 +238,11 @@ class RelocBridge(Node):
         self.lio_pos = math.sqrt(p.x * p.x + p.y * p.y + p.z * p.z)
 
     def on_icp(self, msg):
+        # --once：只接受第一次稳定重定位；之后 map->odom 保持不变。
+        # 这样开机时对齐一次先验图，后面完全交给 FAST-LIVO2 的里程计/先验图跟踪，
+        # 不会再因为新的 TEASER/GICP 结果把 map->odom 拉走。
+        if getattr(self.a, 'once', False) and self.applied is not None:
+            return
         self.n_icp += 1
         T_map_lidar = pose_to_T(msg)
         P = T_mul(T_map_lidar, self.T_lidar_base)      # map←base
@@ -435,6 +444,9 @@ def main():
                     help='应用一次后多少秒内不再接受新结果（等 LIO 归零/稳定）')
     ap.add_argument('--tf-rate', type=float, default=30.0)
     ap.add_argument('--no-tf', action='store_true', help='不发 map->odom（调试）')
+    ap.add_argument('--once', action='store_true',
+                    help='只接受第一次稳定重定位，之后 map->odom 保持不变'
+                         '（开机对齐一次，后续交给 FAST-LIVO2）')
     ap.add_argument('--no-bootstrap-tf', action='store_true',
                     help='未定位前不发 identity map->odom（默认发，方便 RViz 有 map 帧）')
     a, _ = ap.parse_known_args()

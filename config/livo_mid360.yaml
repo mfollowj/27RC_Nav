@@ -24,18 +24,29 @@
 #    -125°/-118°/138° 这种随机值（每次开机都不一样），mcu_bridge 会把它原样发给 MCU。
 #    雷达和 IMU 是同一刚体、出厂标定，LiDAR->IMU 旋转就是单位阵。
 #
+#  ★ 雷达**倒装**（上下颠倒）时会怎样（2026-11-28 起）：
+#    整只雷达翻过来，IMU 原始数据也变成 (0,0,-1 g)，同样会让"世界系"整体翻转
+#    （地图 z 朝下、和先验图对不上，初始 yaw 还会随机）。真机 launch 现在读
+#    robot/config/lidar_mount.yaml 的安装姿态，把 IMU 统一转到"正装等效"再送进
+#    LIO（/livox/imu_mount），extrinsic_R/T 也跟着转 —— 对 LIO 来说等于雷达仍然正装。
+#    所以下面 common.imu_topic 只是**正装默认值**，真机倒装时由 launch 覆盖；
+#    仿真不读那个文件，行为不变。
+#
 #  ★ 改这个文件 = 同时改真机和仿真。改完真机要重新验证，别只跑仿真。
 #
-#  数据流（real/sim 一致）：
-#      /livox/lidar (CustomMsg, 15Hz)
-#        -> livox_preprocess.py（等步长抽稀 + 量程/高度过滤，保留 offset_time）
-#        -> /livox/lidar_filtered
+#  数据流（real/sim 一致，**不做抽稀**）：
+#      /livox/lidar (CustomMsg, 15Hz，逐点 offset_time)
 #        -> fastlivo_mapping -> /cloud_registered, /Laser_map,
 #                               TF odom->base_link, /aft_mapped_to_init
 #
+#  ★ 抽稀节点（livox_preprocess.py）已于 2026-11-20 移除：
+#    实测抽到 4000 点/帧时剧烈转动会拖影、甚至发散；原始全分辨率（~8k 点/帧）
+#    在同一台机器、同一次甩动下稳定。要降点率改下面的 point_filter_num，
+#    它由 LIO 内部抽样，offset_time 按比例保留，比外部抽稀温和。
+#
 #  M3 迁移说明（2026-10-30）：
 #    * 仿真原来用 fast_lio（另一份 mid360 yaml），已切到本文件 + fast_livo；
-#    * 仿真现在也跑 livox_preprocess.py，话题与真机完全一致（/livox/lidar_filtered）；
+#    * 仿真与真机共用同一份 yaml、同一条 /livox/lidar -> LIO 的链路；
 #    * 仿真外参由 launch 覆盖，其余参数与真机逐项相同。
 # ============================================================================
 
@@ -50,8 +61,8 @@
 
     common:
       img_topic: "/left_camera/image"
-      lid_topic: "/livox/lidar_filtered"   # ← 抽稀/滤波后的雷达（real/sim 同一个话题）
-      imu_topic: "/livox/imu"              # ← 原始 IMU（加速度 +1 g z）；不要接 rot_imu 的 /imu/data
+      lid_topic: "/livox/lidar"            # ← 驱动原始 CustomMsg（real/sim 同一个话题，不抽稀）
+      imu_topic: "/livox/imu"              # ← 正装默认值；倒装时真机 launch 换成 /livox/imu_mount
       img_en: 0                            # 0 = 无视觉版（根本不订阅图像）
       lidar_en: 1
       ros_driver_bug_fix: false
@@ -61,7 +72,9 @@
       # 仿真用 launch 覆盖成 [0, 0, 0.06]，不要改这里去迁就仿真。
       # 若贵车做过 LiDAR-IMU 联合标定，把标定结果替换进来（这一步直接决定精度）。
       extrinsic_T: [-0.011, -0.02329, 0.04412]
-      # LiDAR -> IMU：同一刚体、出厂标定，单位阵（原始 IMU 与雷达点同向）
+      # LiDAR -> IMU：同一刚体、出厂标定，单位阵（原始 IMU 与雷达点同向）。
+      # ★ 真机倒装时 launch 会按 robot/config/lidar_mount.yaml 覆盖成安装旋转
+      #   （上下颠倒 = Rx(180°)），并同时把 extrinsic_T 转过去；仿真不受影响。
       extrinsic_R: [1.0, 0.0, 0.0,
                     0.0, 1.0, 0.0,
                     0.0, 0.0, 1.0]
@@ -76,7 +89,7 @@
       exposure_time_init: 0.0
 
     preprocess:
-      point_filter_num: 1                  # 已在 livox_preprocess.py 里抽稀过
+      point_filter_num: 1                  # LIO 内部抽样步长：1=全用，2=隔一取一（降 CPU 用）
       filter_size_surf: 0.1                # 单帧降采样体素
       # ★ 必须显式给 filter_size_map，且取 lio.voxel_size 的约 1/4：
       #   本工程这版 fast_livo 在"先验地图灌图"阶段对这条很敏感 —— filter_size_map
@@ -112,7 +125,7 @@
       dept_err: 0.02
       beam_err: 0.15
       min_eigen_value: 0.005
-      voxel_size: 0.2                      # 室内 0.2 m 合适（0.5 太粗）
+      voxel_size: 0.2                     # 室内 0.2 m 合适（0.5 太粗）
       max_layer: 2
       max_points_num: 50
       layer_init_num: [5, 5, 5, 5, 5]

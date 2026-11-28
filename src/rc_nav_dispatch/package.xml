@@ -1,0 +1,30 @@
+<?xml version="1.0"?>
+<?xml-model href="http://download.ros.org/schema/package_format3.xsd" schematypens="http://www.w3.org/2001/XMLSchema"?>
+<package format="3">
+  <name>rc_nav_dispatch</name>
+  <version>0.1.0</version>
+  <description>
+    Nav2 planner-only -> 位置点序列 -> mcu_bridge（调试期本机跑，后期可原样搬到机器人）。
+    点击 RViz 2D Goal Pose 后调用 planner_server 的 ComputePathToPose，按 lookahead
+    连续跟踪路径，把目标 PoseStamped 发到 mcu_bridge 的 target 话题。
+  </description>
+  <maintainer email="rc@example.com">SCU27RC_Nav</maintainer>
+  <license>Apache-2.0</license>
+
+  <exec_depend>rclpy</exec_depend>
+  <exec_depend>geometry_msgs</exec_depend>
+  <exec_depend>nav_msgs</exec_depend>
+  <exec_depend>nav2_msgs</exec_depend>
+  <exec_depend>tf2_ros</exec_depend>
+  <exec_depend>std_msgs</exec_depend>
+  <exec_depend>action_msgs</exec_depend>
+
+  <test_depend>ament_copyright</test_depend>
+  <test_depend>ament_flake8</test_depend>
+  <test_depend>ament_pep257</test_depend>
+  <test_depend>python3-pytest</test_depend>
+
+  <export>
+    <build_type>ament_python</build_type>
+  </export>
+</package>

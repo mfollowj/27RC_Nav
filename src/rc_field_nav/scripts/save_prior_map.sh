@@ -1,22 +1,30 @@
 #!/usr/bin/env bash
 # ============================================================================
-#  存图（仿真侧）：把当前建图结果落盘成"先验地图三件套"
+#  存图（仿真侧）：把建图落盘结果变成"先验地图三件套"
 # ============================================================================
-#  前提：sim_mapping.launch.py 还在跑（脚本要触发内存里的点云累积器），并且车已经开过场地。
+#  前提：sim_mapping.launch.py 已经**Ctrl-C 结束**（车把场地走完之后）。
 #
-#  ★ 点云来源：**全程累积的 /cloud_registered**（每个 5 cm 格子有十几个点），
-#    而不是 LIO 内部按 filter_size_map 降采样后的 /Laser_map
-#    （实测后者只有 ~77 点/m²、73% 的 5 cm 格子只有 1 个点 —— 做 2D 代价地图必然
-#     "墙是虚线、空地随机出点"）。累积器在 sim_mapping.launch.py 里随建图启动。
+#  落盘方式与 getting_relocal 一致：建图时 FAST-LIVO2 用自己的 pcd_save 边跑边攒，
+#  退出瞬间在 savePCD() 里一次写出
+#      third_party/fast_livo/Log/PCD/all_raw_points.pcd
+#  本脚本读它（超过 50 MB 先按 0.05 m 体素降采样）。**没退出就没有这个文件。**
+#
+#  老流程（外部累积器攒 /cloud_registered、再由本脚本发 /save_prior_map 触发）
+#  保留为回退路径，只有 sim_mapping.launch.py 传 map_accum:=true 时才有累积器。
 #
 #  产物（默认写到包内 maps/）：
-#      <名字>_map.pcd           先验 3D 点云（稠密）
+#      <名字>_map.pcd           先验 3D 点云（odom 系）
 #      <名字>_traj.txt          建图轨迹
 #      <名字>_costmap.pgm/.yaml Nav2 map_server 用的 2D 占据栅格
 #      <名字>_costmap.meta.json ground_z / imu_height / 分辨率 + terrain 统计
 #      <名字>_costmap_elev.npy  当地地面高度场（方案A 中间产物）
 #      <名字>_costmap_cost.pgm  代价栅格（方案甲产物，给将来的 costmap layer 用）
 #      <名字>_costmap_traversability.png  可通行性预览
+#
+#  环境变量：
+#      RC_LIO_PCD=/abs/all_raw_points.pcd   指定 LIO 的输出文件
+#      RC_DS_THRESHOLD_MB=50                超过多少 MB 先降采样
+#      RC_DS_LEAF=0.05                      降采样体素
 #
 #  用法：
 #      ros2 run rc_field_nav save_prior_map.sh              # 默认名字 prior
@@ -38,23 +46,63 @@ MAPS="${RC_MAPS_DIR:-${PKG_PREFIX}/share/rc_field_nav/maps}"
 TRAJ_SRC="${RC_TRAJ_FILE:-$HOME/rc_field_traj.txt}"
 mkdir -p "${MAPS}"
 
-echo "=============================================================="
-echo "[1/4] 触发点云累积器落盘（/save_prior_map）"
-rm -f "${MAPS}/accum.pcd"
-if ros2 topic pub --once /save_prior_map std_msgs/msg/Empty {} >/dev/null 2>&1; then
-    for _ in $(seq 1 30); do
-        [ -s "${MAPS}/accum.pcd" ] && break
-        sleep 1
+# FAST-LIVO2 的 pcd_save 写到 ROOT_DIR/Log/PCD/，ROOT_DIR 是**编译期**确定的
+# third_party/fast_livo/。先从 RC_ROOT（env.sh 会设）或当前目录往上找。
+LIO_PCD="${RC_LIO_PCD:-}"
+DS_THRESHOLD="${RC_DS_THRESHOLD_MB:-50}"
+DS_LEAF="${RC_DS_LEAF:-0.05}"
+
+find_lio_pcd() {
+    [ -n "${LIO_PCD}" ] && [ -s "${LIO_PCD}" ] && { printf '%s\n' "${LIO_PCD}"; return 0; }
+    local d="${RC_ROOT:-${PWD}}"
+    while [ -n "${d}" ] && [ "${d}" != "/" ]; do
+        if [ -s "${d}/third_party/fast_livo/Log/PCD/all_raw_points.pcd" ]; then
+            printf '%s\n' "${d}/third_party/fast_livo/Log/PCD/all_raw_points.pcd"; return 0
+        fi
+        d="$(dirname "${d}")"
     done
-fi
-if [ -s "${MAPS}/accum.pcd" ]; then
-    cp "${MAPS}/accum.pcd" "${MAPS}/${NAME}_map.pcd"
-    echo "      稠密点云 -> ${MAPS}/${NAME}_map.pcd ($(du -h "${MAPS}/${NAME}_map.pcd" | cut -f1))"
+    return 1
+}
+
+echo "=============================================================="
+echo "[1/4] 点云"
+CLOUD_DST="${MAPS}/${NAME}_map.pcd"
+CLOUD_SRC=""
+if CLOUD_SRC="$(find_lio_pcd)"; then
+    echo "      FAST-LIVO2 退出时写下的图 -> ${CLOUD_SRC} ($(du -h "${CLOUD_SRC}" | cut -f1))"
+    _sz_mb=$(( $(stat -c %s "${CLOUD_SRC}") / 1048576 ))
+    if [ "${_sz_mb}" -ge "${DS_THRESHOLD}" ] && [ -f "${LIB}/downsample_pcd.py" ]; then
+        echo "      图 ${_sz_mb} MB >= ${DS_THRESHOLD} MB，按 ${DS_LEAF} m 体素降采样" \
+             "（原始文件留在原处）"
+        python3 "${LIB}/downsample_pcd.py" "${CLOUD_SRC}" "${CLOUD_DST}" --leaf "${DS_LEAF}" \
+            || cp -f "${CLOUD_SRC}" "${CLOUD_DST}"
+    else
+        cp -f "${CLOUD_SRC}" "${CLOUD_DST}"
+    fi
 else
-    echo "      [警告] 没拿到累积点云 —— 这次建图没有起的累积器（比如你直接用 nav 模式？）"
-    echo "             退回抓 /Laser_map 快照，密度会低很多（墙会变虚线）"
-    python3 "${LIB}/save_pointcloud_pcd.py" -t /Laser_map -o "${MAPS}/${NAME}_map.pcd" --timeout 30 || exit 1
+    # 回退：老的外部累积器（只有 map_accum:=true 才有）
+    if pgrep -f 'fastlivo_mappin[g]' >/dev/null 2>&1; then
+        echo "      [注意] LIO 还在跑：all_raw_points.pcd 是它【退出时】才写的。"
+        echo "             先 Ctrl-C 结束建图，再跑本脚本。"
+    fi
+    echo "      没找到 all_raw_points.pcd，回退到外部累积器（/save_prior_map）"
+    rm -f "${MAPS}/accum.pcd"
+    if ros2 topic pub --once /save_prior_map std_msgs/msg/Empty {} >/dev/null 2>&1; then
+        for _ in $(seq 1 30); do
+            [ -s "${MAPS}/accum.pcd" ] && break
+            sleep 1
+        done
+    fi
+    if [ -s "${MAPS}/accum.pcd" ]; then
+        cp "${MAPS}/accum.pcd" "${CLOUD_DST}"
+        echo "      稠密点云 -> ${CLOUD_DST} ($(du -h "${CLOUD_DST}" | cut -f1))"
+    else
+        echo "      [警告] 没拿到累积点云 —— 这次建图没有起累积器（或 LIO 还没退出）"
+        echo "             退回抓 /Laser_map 快照，密度会低很多（墙会变虚线）"
+        python3 "${LIB}/save_pointcloud_pcd.py" -t /Laser_map -o "${CLOUD_DST}" --timeout 30 || exit 1
+    fi
 fi
+[ -s "${CLOUD_DST}" ] || { echo "[错误] 目标点云为空：${CLOUD_DST}"; exit 1; }
 
 echo "[2/4] 轨迹 -> ${MAPS}/${NAME}_traj.txt"
 if [ -s "${TRAJ_SRC}" ]; then

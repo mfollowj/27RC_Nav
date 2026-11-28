@@ -91,7 +91,7 @@ V3 场地和 5 类模型从安装后的 `share/rc_field_nav/worlds/cn_v3_draft` 
 ./sim_map.sh field:=cn_v3_draft
 ```
 
-另开终端用 `./sim_teleop.sh` 低速采集地面区域，再保留新名字存图：
+另开终端用 `./sim_teleop.sh` 低速采集地面区域；采完在 `sim_map.sh` 那个终端 **Ctrl-C**（图在 LIO 退出时才写盘，随后自动加工成默认名 `prior`）。要给这批 V3 数据单独命名，再跑一次：
 
 ```bash
 ./sim_save_map.sh cn_v3_draft

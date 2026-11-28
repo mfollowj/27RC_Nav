@@ -1,0 +1,56 @@
+# ============================================================================
+#  Nav2 参数：只做规划（planner-only），配合 nav_goal_dispatch + mcu_bridge
+# ============================================================================
+#  与 nav2_real.yaml 的区别：
+#    * 不启 controller_server / bt_navigator / behavior_server / velocity_smoother；
+#    * 全局代价地图只用 static_layer + inflation_layer（静态 2D 图）；
+#    * 不做 2D 激光/点云避障，先把“规划 -> 位置点 -> MCU”跑通；
+#    * 车是 0.8 m x 0.8 m 正方形，footprint 按半边长 0.40 m 写。
+#  由 real_nav_planner_only.launch.py 读取；map_server 的 yaml_filename 由 launch 覆盖。
+# ============================================================================
+
+map_server:
+  ros__parameters:
+    use_sim_time: False
+    yaml_filename: ""
+    frame_id: "map"
+    topic_name: "map"
+
+planner_server:
+  ros__parameters:
+    use_sim_time: False
+    expected_planner_frequency: 5.0
+    planner_plugins: ["GridBased"]
+    GridBased:
+      plugin: "nav2_smac_planner/SmacPlanner2D"
+      tolerance: 0.125
+      downsample_costmap: false
+      # 新图未知区 22.5%，第一版不允许穿未知区
+      allow_unknown: false
+      max_iterations: 1000000
+      max_on_approach_iterations: 1000
+      max_planning_time: 2.0
+      cost_penalty: 2.0
+
+global_costmap:
+  global_costmap:
+    ros__parameters:
+      use_sim_time: False
+      update_frequency: 2.0
+      publish_frequency: 1.0
+      global_frame: "map"
+      robot_base_frame: "base_link"
+      # 0.8 m 正方形：半边长 0.40 m
+      footprint: "[[0.40, 0.40], [0.40, -0.40], [-0.40, -0.40], [-0.40, 0.40]]"
+      resolution: 0.05
+      track_unknown_space: true
+      transform_tolerance: 0.5
+      plugins: ["static_layer", "inflation_layer"]
+      static_layer:
+        plugin: "nav2_costmap_2d::StaticLayer"
+        map_subscribe_transient_local: True
+      inflation_layer:
+        plugin: "nav2_costmap_2d::InflationLayer"
+        cost_scaling_factor: 3.5
+        inflation_radius: 0.80
+      always_send_full_costmap: True

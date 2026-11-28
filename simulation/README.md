@@ -8,7 +8,7 @@
 - [robots/README.md](robots/README.md)：BR 麦轮滚子、TR 普通轮和机构模型、原生控制话题及生成方法；模型位于 `robots/models/robocon_{br,tr}_video_v2/`。
 - Classic 导航启动：仓库根 `./sim_map.sh`、`./sim_nav.sh`、`./sim_teleop.sh`、`./sim_save_map.sh`。
 - LIO：**FAST-LIVO2（无视觉）**，与真机共用 `config/livo_mid360.yaml`；
-  抽稀节点也是真机那个 `livox_preprocess.py`（同一话题 `/livox/lidar_filtered`）。
+  点云不抽稀：`/livox/lidar` 原始 CustomMsg 直连 FAST-LIVO2，与真机同一条链路。
 - 重定位：`sim_navigation.launch.py` 走真机那条
   `teaser_gicp_node -> reloc_bridge -> /relocalization_result + map->odom`，
   LIO 以 `locate_in_prior_map` 跟踪先验图；旧的 4-DOF `prior_map_localizer`

@@ -100,6 +100,21 @@ cp robot/patches/LIVMapper.h.orig third_party/fast_livo/include/LIVMapper.h
 （`.orig` 备份当前在 `robot/patches/`；它们是打补丁前从
 `/home/zx/SCURC_Nav_Sim/.../FAST-LIVO2` 拷出来的原始文件。）
 
+### 7. 丢弃重复雷达帧（2026-11-20）
+
+`livox_pcl_cbk` 里新增守卫：header 时间戳与上一帧**完全相同**的回调直接丢弃。
+
+原因：仿真插件每帧会发两次（实测 33% 的帧 Δt=0，0.1/0.0/0.1/0.0 交替），真机在驱动
+重复启动或 QoS 重投时也会出现。以前外部抽稀节点（`livox_preprocess.py`）用墙钟限频
+**顺手**把它们滤掉了；抽稀节点移除后重复帧直连 LIO，Δt=0 的帧会让 IMU 预积分退化、
+同一份测量被更新两次（协方差过度收紧），长时间跑容易发散（实测仿真 176 s 后崩）。
+
+日志里会出现（5 s 节流）：
+
+```
+[laserMapping]: 丢弃重复雷达帧（header stamp 与上一帧相同，累计 N 帧）
+```
+
 ## 配套组件
 
 - `src/relocalization`：从

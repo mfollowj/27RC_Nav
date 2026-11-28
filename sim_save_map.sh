@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# ② 仿真存图：把当前建图结果落盘成先验地图三件套
-#    前提：./sim_map.sh 还在跑，且已经用键盘把场地走过一遍
+# ② 仿真存图：把建图落盘结果变成先验地图三件套
+#    前提：./sim_map.sh 已经 **Ctrl-C 退出**，且已经用键盘把场地走过一遍
+#          （图的来源是 FAST-LIVO2 退出时写的 all_raw_points.pcd，与 getting_relocal 一致）
 #
 #    ./sim_save_map.sh            # -> maps/prior_map.pcd + prior_traj.txt + prior_costmap.*
 #    ./sim_save_map.sh mymap      # 自定义名字

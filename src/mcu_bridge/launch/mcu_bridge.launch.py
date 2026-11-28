@@ -23,7 +23,11 @@ def launch_bridge(context):
                             ('dry_run', bool)]:
         value = LaunchConfiguration(key).perform(context)
         if value:
-            overrides[key] = ParameterValue(value, value_type=value_type)
+            # 必须把 substitution 交给 ParameterValue，由 launch 按 value_type
+            # 做转换；直接传 perform() 出来的字符串会让 bool/int 参数抛
+            # "value='false' is not an instance of <class 'bool'>"。
+            overrides[key] = ParameterValue(LaunchConfiguration(key),
+                                            value_type=value_type)
     return [Node(
         package='mcu_bridge',
         executable='mcu_bridge_node',

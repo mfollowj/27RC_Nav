@@ -55,9 +55,9 @@
 
 | 命令 | 作用 | 常用参数／前提 |
 | --- | --- | --- |
-| `./sim_map.sh` | 场地、机器人、传感器与 FAST-LIVO2 建图 | `field:=`、`world:=`、`x:=`、`y:=`、`z:=`、`yaw:=`、`gui:=`、`rviz:=` |
+| `./sim_map.sh` | 场地、机器人、传感器与 FAST-LIVO2 建图；**Ctrl-C 后自动加工成导航图** | `field:=`、`world:=`、`x:=`、`y:=`、`z:=`、`yaw:=`、`gui:=`、`rviz:=`、`--no-save` |
 | `./sim_teleop.sh` | 键盘发布速度 | 建图／仿真在运行，切到导航前停止遥控 |
-| `./sim_save_map.sh [名字]` | 保存先验 PCD、轨迹与二维图 | 保持建图运行；名字是位置参数，默认 `prior` |
+| `./sim_save_map.sh [名字]` | 单独重做加工（`sim_map.sh` 已自动调用） | 建图结束后用；名字是位置参数，默认 `prior` |
 | `./sim_nav.sh` | 先验图定位、FAST-LIVO2、Nav2 | `field:=`、`prior_map:=`、`map:=`、`params_file:=` |
 | `./sim_nav.sh reloc_impl:=voxel` | 保留的旧体素定位实现 | 需要对应地图，供对照使用 |
 
@@ -69,8 +69,8 @@
 
 | 命令 | 作用 | 常用参数／前提 |
 | --- | --- | --- |
-| `./real_map.sh` | 驱动、抽稀、LIO、轨迹与累积建图 | `rviz:=`、`points_per_frame:=`；接通雷达 |
-| `./real_save_map.sh [名字] --imu-height 0.30` | 点云、轨迹、二维图与检查 | 建图保持运行；高度填实测米值 |
+| `./real_map.sh` | 驱动、LIO、建图；**Ctrl-C 后自动加工成导航图** | `rviz:=`、`lid_topic:=`、`--no-save`、`RC_IMU_HEIGHT=0.32`、`map_accum:=true`（旧累积器） |
+| `./real_save_map.sh [名字] --imu-height 0.30` | 单独重做加工（`real_map.sh` 已自动调用） | 建图结束后用；高度填实测米值 |
 | `./real_reloc.sh` | 6-DOF 重定位与 LIO | 默认 `nav2:=false`，可选 `map_path:=`、`rviz:=` |
 | `./real_nav.sh` | 6-DOF 重定位、LIO、Nav2 | 成对先验图；`map_path:=`、`map:=`、`params_file:=` |
 | `./real_nav.sh nav2:=false` | 只验证定位 | 先观察点云对齐和 `/reloc_status` |

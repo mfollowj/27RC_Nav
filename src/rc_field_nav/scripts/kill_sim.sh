@@ -32,7 +32,7 @@ for _ in $(seq 1 20); do
 done
 
 found=0
-for pid in $(pgrep -f 'gzserver|gzclient|rviz2|fastlio_mapping|fastlivo_mapping|octomap_server_node|spawn_entity.py|robot_state_publisher|controller_manager|camera_container|livox' 2>/dev/null)            $(pgrep -f 'rc_field_nav|omni_drive|omni_teleop|prior_map_localizer|record_trajectory|save_cloud_pcd|traj_recorder|livox_preprocess|nav2_supervisor|nav2_watchdog|reloc_pose_to_tf|map_server|lifecycle_manager|planner_server|controller_server|bt_navigator|behavior_server|waypoint_follower|velocity_smoother|smoother_server' 2>/dev/null); do
+for pid in $(pgrep -f 'gzserver|gzclient|rviz2|fastlio_mapping|fastlivo_mapping|octomap_server_node|spawn_entity.py|robot_state_publisher|controller_manager|camera_container|livox' 2>/dev/null)            $(pgrep -f 'rc_field_nav|omni_drive|omni_teleop|prior_map_localizer|record_trajectory|save_cloud_pcd|traj_recorder|nav2_supervisor|nav2_watchdog|reloc_pose_to_tf|map_server|lifecycle_manager|planner_server|controller_server|bt_navigator|behavior_server|waypoint_follower|velocity_smoother|smoother_server' 2>/dev/null); do
     case "$SKIP" in *" $pid "*) continue ;; esac
     [ -r "/proc/$pid/environ" ] || continue
     # ★ 只认"我们域里"的进程

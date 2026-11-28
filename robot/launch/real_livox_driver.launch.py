@@ -14,11 +14,14 @@
 本文件会读 `config/mid360_config.json`，然后：
   * 用 `lidar_ip`（默认取 json 里的值）所在子网，自动找到本机对应网卡的 IP，
     覆盖 `host_net_info` 的四个 IP —— 换机器（192.168.1.50 / .100 …）不用改文件；
+  * 先 ping 一下 json 里的雷达 IP：不通就监听本机 Livox 收包端口，用"正在推流
+    的源地址"自动纠正（雷达换 IP/换机器后，配置地址失效时驱动会**静默**不发布
+    任何话题，看起来就是"雷达拉不起来"）；仍找不到才按原配置启动；
   * 生成一份临时 json 交给驱动，原文件不动。
 
 用法：
     ros2 launch <repo>/robot/launch/real_livox_driver.launch.py
-    ros2 launch ... host_ip:=192.168.1.100 lidar_ip:=192.168.1.126
+    ros2 launch ... host_ip:=192.168.1.100 lidar_ip:=192.168.1.199
     ros2 launch ... config:=/path/to/mid360_config.json
 """
 import json
@@ -54,6 +57,53 @@ def _detect_host_ip(lidar_ip):
     return None
 
 
+def _reachable(ip, timeout=1):
+    """ping 一下，判断配置里的雷达 IP 现在还在不在。"""
+    try:
+        r = subprocess.run(['ping', '-c', '1', '-W', str(timeout), ip],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                           timeout=timeout + 1)
+        return r.returncode == 0
+    except Exception:
+        return False
+
+
+def _sniff_lidar_ip(ports, timeout=1.2):
+    """从本机 Livox 收包端口反推雷达 IP。
+
+    雷达已经在本机推流（但 IP 与 json 不一致）时，源地址就是雷达地址。
+    只需要普通 UDP 权限，不需要 root。端口被占用/收不到包就返回 None。
+    """
+    import select
+    import socket
+
+    socks = []
+    try:
+        for p in ports:
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            try:
+                s.bind(('0.0.0.0', int(p)))
+            except OSError:
+                s.close()
+                continue
+            s.setblocking(False)
+            socks.append(s)
+        if not socks:
+            return None
+        ready, _, _ = select.select(socks, [], [], timeout)
+        for s in ready:
+            try:
+                _, addr = s.recvfrom(2048)
+                return addr[0]
+            except OSError:
+                continue
+        return None
+    finally:
+        for s in socks:
+            s.close()
+
+
 def _runtime_config(base, lidar_ip, host_ip):
     with open(base, 'r', encoding='utf-8') as f:
         cfg = json.load(f)
@@ -80,8 +130,29 @@ def _setup(context, *args, **kwargs):
     lidar_arg = LaunchConfiguration('lidar_ip').perform(context).strip()
 
     with open(base, 'r', encoding='utf-8') as f:
-        base_lidar = (json.load(f).get('lidar_configs') or [{}])[0].get('ip', '')
+        cfg = json.load(f)
+    base_lidar = (cfg.get('lidar_configs') or [{}])[0].get('ip', '')
+    host_ports = cfg.get('MID360', {}).get('host_net_info', {})
     lidar_ip = lidar_arg or base_lidar
+
+    # ★ 换过雷达/改过雷达 IP 之后，json 里的地址会**悄悄**失效：
+    #   驱动照常启动、进程也在，但一个话题都不发布（没有 publish 者），
+    #   看起来就像"雷达拉不起来"。所以先探一下配置地址，不通就按正在推流的
+    #   源地址自动纠正，并提示去改 json。
+    if lidar_ip and not _reachable(lidar_ip):
+        sniffed = _sniff_lidar_ip([host_ports.get('point_data_port', 56301),
+                                   host_ports.get('imu_data_port', 56401)])
+        if sniffed and sniffed != lidar_ip:
+            print('[livox] 配置里的雷达 IP %s 不通；实时数据流来自 %s，本次改用 %s'
+                  % (lidar_ip, sniffed, sniffed))
+            print('[livox] 建议把 %s 的 lidar_configs[0].ip 改成 %s'
+                  % (base, sniffed))
+            lidar_ip = sniffed
+        else:
+            print('[livox] 警告：雷达 %s ping 不通，也没收到它的数据流；'
+                  '检查网线、供电和网段（同网段本机网卡应为 %s）'
+                  % (lidar_ip, '.'.join(lidar_ip.split('.')[:3]) + '.x'))
+
     host_ip = host_arg or _detect_host_ip(lidar_ip) or ''
 
     if host_ip:

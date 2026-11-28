@@ -10,12 +10,14 @@
 
 流程（配合仓库根目录 sim_*.sh 使用）：
     起本 launch -> 另开终端 sim_teleop.sh 把场地走一遍
-    -> 另开终端 sim_save_map.sh 存成 prior_map.pcd / prior_costmap.yaml
+    -> **Ctrl-C 结束**（FAST-LIVO2 退出时把整张图写到
+       third_party/fast_livo/Log/PCD/all_raw_points.pcd，与 getting_relocal 一致）
+    -> sim_save_map.sh 存成 prior_map.pcd / prior_costmap.yaml
     -> 再起 sim_navigation.launch.py 用这张先验图导航
 
-数据流（与真机一致）：
-    /livox/lidar (CustomMsg) -> livox_preprocess.py -> /livox/lidar_filtered
-      -> fastlivo_mapping -> /cloud_registered, /aft_mapped_to_init, TF odom->base_link
+数据流（与真机一致，点云不抽稀）：
+    /livox/lidar (CustomMsg) -> fastlivo_mapping
+      -> /cloud_registered, /aft_mapped_to_init, TF odom->base_link
 
 TF 约定：
   * odom->base_link 由 FAST-LIVO2 发布（sim.launch.py 传 publish_odom_tf:=false，
@@ -55,14 +57,15 @@ REPO_ROOT = _find_repo_root()
 # ★ robot / simulation 共用：LIO 参数、相机占位参数与雷达抽稀节点。
 SHARED_LIVO_CONFIG = os.path.join(REPO_ROOT, 'config', 'livo_mid360.yaml')
 SHARED_CAMERA_CONFIG = os.path.join(REPO_ROOT, 'config', 'camera_pinhole.yaml')
-PREPROCESS_SCRIPT = os.path.join(REPO_ROOT, 'robot', 'scripts',
-                                 'livox_preprocess.py')
 # 仿真里 LiDAR 在 IMU 系下的平移 = livox(0.50) - imu(0.44)，与 urdf 一致
 SIM_EXTRAINSIC_T = [0.0, 0.0, 0.06]
 # 仿真里 LiDAR 与 IMU 同向（没倒装），LiDAR->IMU 旋转是单位阵
 SIM_EXTRINSIC_R = [1.0, 0.0, 0.0,
                    0.0, 1.0, 0.0,
                    0.0, 0.0, 1.0]
+# FAST-LIVO2 的 pcd_save 写到 ROOT_DIR/Log/PCD/，ROOT_DIR 编译期固定为仓库内
+# third_party/fast_livo/（见其 CMakeLists.txt:44）。目录不存在时会**静默写不出来**。
+LIO_PCD_DIR = os.path.join(REPO_ROOT, 'third_party', 'fast_livo', 'Log', 'PCD')
 
 
 def generate_launch_description():
@@ -95,14 +98,13 @@ def generate_launch_description():
     livo_config = LaunchConfiguration('livo_config')
     camera_config = LaunchConfiguration('camera_config')
 
-    preprocess = LaunchConfiguration('preprocess')
-    points_per_frame = LaunchConfiguration('points_per_frame')
-    rate = LaunchConfiguration('rate')
+    lid_topic = LaunchConfiguration('lid_topic')
 
     record_traj = LaunchConfiguration('record_trajectory')
     traj_file = LaunchConfiguration('traj_file')
     lidar_samples = LaunchConfiguration('lidar_samples')
     lidar_downsample = LaunchConfiguration('lidar_downsample')
+    map_accum = LaunchConfiguration('map_accum')
 
     default_traj = os.path.expanduser('~/rc_field_traj.txt')
 
@@ -123,13 +125,9 @@ def generate_launch_description():
         DeclareLaunchArgument('camera_config', default_value=SHARED_CAMERA_CONFIG,
                               description='FAST-LIVO2 无视觉模式也要求加载相机参数文件'),
 
-        # 雷达抽稀/滤波：与真机跑同一个节点、同一组默认值
-        DeclareLaunchArgument('preprocess', default_value='true',
-                              description='是否跑 livox_preprocess.py（与真机同一节点）'),
-        DeclareLaunchArgument('points_per_frame', default_value='4000',
-                              description='每帧保留点数：3000~6000 之间最合适'),
-        DeclareLaunchArgument('rate', default_value='15.0',
-                              description='抽稀输出帧率 Hz（与真机 15 Hz 一致）'),
+        # 雷达点云直连 LIO（不抽稀），与真机同一条链路
+        DeclareLaunchArgument('lid_topic', default_value='/livox/lidar',
+                              description='喂给 FAST-LIVO2 的雷达话题（CustomMsg 原始数据）'),
 
         DeclareLaunchArgument('record_trajectory', default_value='true',
                               description='是否把 LIO 轨迹记下来（生成 2D 代价地图时射线投射要用）'),
@@ -138,6 +136,10 @@ def generate_launch_description():
         DeclareLaunchArgument('lidar_samples', default_value='20000',
                               description='Livox 插件每帧消费的 CSV 行数（=一个完整扫描花样）'),
         DeclareLaunchArgument('lidar_downsample', default_value='4'),
+        DeclareLaunchArgument('map_accum', default_value='false',
+                              description='额外的外部累积器（老的落盘方式）：边建图边把'
+                                          ' /cloud_registered 攒成 accum.pcd。默认关，'
+                                          '落盘由 LIO 自己的 pcd_save 完成'),
     ]
 
     # ---- 1) 仿真：Livox 后端 + 关掉插件的 odom TF（交给 LIO）----
@@ -152,18 +154,11 @@ def generate_launch_description():
                           'x': x, 'y': y, 'z': z, 'yaw': yaw}.items(),
     )
 
-    # ---- 2) 雷达抽稀/滤波（与真机同一个脚本、同一组参数）----
-    pre = ExecuteProcess(
-        output='screen', condition=IfCondition(preprocess),
-        cmd=['python3', PREPROCESS_SCRIPT,
-             '--in-topic', '/livox/lidar',
-             '--out-topic', '/livox/lidar_filtered',
-             '--points-per-frame', points_per_frame,
-             '--rate', rate],
-    )
-
     # ---- 3) FAST-LIVO2（无视觉，建图模式）----
     #   参数来自共用 yaml；只覆盖"平台差异"（外参）和仿真时间。
+    #   ★ 落盘方式与 getting_relocal 一致：由 LIO 自己的 pcd_save 攒，退出时写出
+    #     all_raw_points.pcd。只在本 launch 打开（yaml 保持 false），否则导航 launch
+    #     也会在退出时覆盖掉录好的图。
     livo = Node(
         package='fast_livo', executable='fastlivo_mapping', name='laserMapping',
         output='screen',
@@ -174,7 +169,19 @@ def generate_launch_description():
                     # 共用 yaml 是按"真机倒装"写的：仿真 IMU 没翻、话题也不同，覆盖回来
                     {'extrin_calib': {'extrinsic_R': SIM_EXTRINSIC_R}},
                     {'common': {'imu_topic': '/livox/imu'}},
+                    {'common': {'lid_topic': lid_topic}},
+                    # ★ 字面量 bool：LaunchConfiguration 替出来是字符串，
+                    #   declare_parameter<bool> 会抛类型异常。
+                    {'pcd_save': {'pcd_save_en': True}},
+                    {'pcd_save': {'interval': -1}},   # -1 = 退出时存成单个文件
                     {'locate_in_prior_map': False}],
+    )
+
+    # ---- 3b) 先建好 FAST-LIVO2 的输出目录（savePCD() 不会自建目录）----
+    mkdir_pcd = ExecuteProcess(
+        output='log',
+        cmd=['bash', '-c', 'mkdir -p "%s" && echo "[pcd_save] 输出目录: %s"'
+             % (LIO_PCD_DIR, LIO_PCD_DIR)],
     )
 
     # ---- 4) 轨迹记录：给 map3d_to_costmap.py 做射线投射（生成空闲区）----
@@ -189,15 +196,15 @@ def generate_launch_description():
         parameters=[{'use_sim_time': use_sim_time}],
     )
 
-    # ---- 5) 全程累积点云：边建图边把 /cloud_registered 攒成一张稠密地图 ----
-    #   为什么不用 /Laser_map：那是 LIO 内部降采样后的地图，做 2D 代价地图会
-    #   "墙是虚线、空地随机出点"。这里改成累积每一帧配准后的点云（体素去重）。
-    #   落盘位置用临时名 accum.pcd，由 save_prior_map.sh 触发后改名成 <名字>_map.pcd。
+    # ---- 5) 可选：额外的外部累积器（老的落盘方式，默认关）----
+    #   默认由 LIO 自己攒并写盘（pcd_save）。只有在想保留旧流程时才 map_accum:=true；
+    #   两层同时攒会多占一整份内存。
     accumulator = Node(
         package='rc_field_nav',
         executable='save_cloud_pcd.py',
         name='cloud_accumulator',
         output='screen',
+        condition=IfCondition(map_accum),
         parameters=[{'use_sim_time': use_sim_time}],
         arguments=['--topic', '/cloud_registered',
                    '-o', os.path.join(pkg_share, 'maps', 'accum.pcd'),
@@ -222,8 +229,9 @@ def generate_launch_description():
     # 在 sim 包进来之前先把用户给的 rviz 存起来
     ld.add_action(SetLaunchConfiguration('rviz_self', rviz))
     ld.add_action(sim)
+    # 输出目录必须在 LIO 退出写盘之前就存在（savePCD 不会自建）
+    ld.add_action(mkdir_pcd)
     # LIO 要等雷达/IMU 有数据
-    ld.add_action(TimerAction(period=8.0, actions=[pre]))
     ld.add_action(TimerAction(period=10.0, actions=[livo, traj, accumulator]))
     ld.add_action(rviz_node)
     return ld

@@ -28,7 +28,7 @@
 - 地图名字表达场地或采集用途，例如 `cn_v3_draft_map.pcd` 与 `cn_v3_draft_costmap.yaml`；同次产物配套使用。版本与变更过程由 Git 记录。
 - 生成资产修改生成源，再运行对应生成器。V3 的 `source/` 是维护输入，生成的 `models/`、`worlds/` 按 [地图说明](maps.md) 更新。
 
-真机与仿真存在同名工具。`save_prior_map.sh` 的两份实现处理不同累积器与保存路径，分别保留；代码归并要先核对行为与调用方。
+真机与仿真存在同名工具。`save_prior_map.sh` 的两份实现分别处理真机与仿真的地图目录、轨迹来源和包路径，落盘来源相同（FAST-LIVO2 退出时写的 `all_raw_points.pcd`，均按体积决定是否先降采样），分别保留；代码归并要先核对行为与调用方。
 
 `src/relocalization/legacy/src/` 与 `legacy/launch/` 保存本包旧研究实现和旧启动文件。它们从当前源码／启动目录移出，不参与默认构建与安装；当前 `src/` 只保留 `teaser_gicp_node.cpp` 和 `transform_publisher.cpp`。
 

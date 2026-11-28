@@ -1107,6 +1107,21 @@ void LIVMapper::livox_pcl_cbk(const livox_ros_driver2::msg::CustomMsg::ConstShar
   }
 
   double cur_head_time = stamp2Sec(msg->header.stamp);
+
+  // ★ 重复帧保护：header 时间戳与上一帧相同的，直接丢弃。
+  //   - 仿真插件每帧会发两次（实测 33% 的帧 dt=0，0.1/0.0/0.1/0.0 交替）；
+  //   - 真机在驱动重复启动或 QoS 重投时也会出现；
+  //   - 重复帧进 EKF 时 Δt=0、IMU 队列已空，预积分退化，是发散的一个入口。
+  if (last_timestamp_lidar > 0.0 && std::fabs(cur_head_time - last_timestamp_lidar) < 1e-6)
+  {
+    static int n_dup = 0;
+    ++n_dup;
+    RCLCPP_WARN_THROTTLE(this->node->get_logger(), *this->node->get_clock(), 5000,
+                         "丢弃重复雷达帧（header stamp 与上一帧相同，累计 %d 帧）", n_dup);
+    mtx_buffer.unlock();
+    return;
+  }
+
   RCLCPP_INFO(this->node->get_logger(), "Get LiDAR, its header time: %.6f", cur_head_time);
   if (cur_head_time < last_timestamp_lidar)
   {

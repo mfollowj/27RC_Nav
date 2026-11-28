@@ -86,12 +86,12 @@
   外参（真机出厂值 vs 仿真 `[0,0,0.06]`）与 `use_sim_time`。
 - **小机器人默认启动**（2026-10-31）：`Nav/real/start_robot.sh`（机器人上 `~/SCU27RC_Nav/start_robot.sh`）
   取代了 SCURM 的 `position_only.launch.py`（后者已在机器人上改名禁用）。
-  链路：驱动(15Hz) → `cmd_chassis/rot_imu` → 抽稀 → fast_livo → mcu_bridge。
+  链路：驱动(15Hz) → `cmd_chassis/rot_imu` → fast_livo → mcu_bridge。
   机器人上 **用本仓库自己编的 fast_livo**（`Deps/livo_install`，与共用 YAML 配套，
   帧名 `odom->base_link`）；环境里那份 New_Nav 的 fast_livo 用同一份 YAML 会发散
   （实测位姿跑到上万米），已确认是版本差异，不是配置问题。
-- **雷达/抽稀/LIO 统一 15 Hz**（2026-10-31）：驱动 `publish_freq=15`、
-  `livox_preprocess.py --rate 15`、`livo_mid360.yaml` 的 `scan_rate: 15`、
+- **雷达/LIO 统一 15 Hz**（2026-10-31；抽稀节点已于 2026-11-20 移除）：驱动 `publish_freq=15`、
+  `livo_mid360.yaml` 的 `scan_rate: 15`、
   仿真 Gazebo 雷达 `update_rate=15`、`pointcloud_to_laserscan` 的 `scan_time=0.0667`。
   Mid-360 的点率是硬件固定的 20 万点/秒，15 Hz 只是把点流切成每帧约 1.3 万点；
   机器人上 SCURM 那套 fast_lio 的 `scan_rate` 也已同步改成 15（改前有备份）。
@@ -112,8 +112,8 @@
 #### Nav/sim（仿真）
 
 - ✅ 场地 world、BR 模型、Mid-360 仿真插件（CustomMsg 与真机一致）。
-- ✅ **LIO 已切到 fast_livo**（`lio_map.launch.py`），与真机同一份参数、同一个
-  `livox_preprocess.py`、同一条 `/livox/lidar -> /livox/lidar_filtered` 话题链。
+- ✅ **LIO 已切到 fast_livo**（`lio_map.launch.py`），与真机同一份参数、
+  同一条 `/livox/lidar` 原始 CustomMsg 直连链路（点云不抽稀）。
 - ✅ **重定位已换成真机链路**（`nav_prior_map.launch.py`）：
   `teaser_gicp_node -> reloc_bridge -> /relocalization_result + map->odom`，
   LIO 走 `locate_in_prior_map`，收到稳定位姿就重建体素图。
@@ -153,7 +153,7 @@
 ./sim_save_map.sh field
 ```
 
-- 抽稀节点：`/livox/lidar -> /livox/lidar_filtered`，与真机同一脚本同一参数。
+- 雷达链路：`/livox/lidar` 原始 CustomMsg 直连 LIO（2026-11-20 起不再抽稀）。
 - LIO 累积 422 帧 / 579486 点 → 去重 47144 点；存图后 `field_map.pcd` 52999 点。
 - 2D 图：147 x 146 格、0.05 m、7.4 x 7.3 m，`map_sanity_check` → **VERDICT: OK**。
 

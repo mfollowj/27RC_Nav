@@ -25,9 +25,10 @@ mcu_bridge:
     base_frame: "base_link"   # 只有退回 TF 时才用
 
     # ---- 目标点 ----------------------------------------------------------
-    # RViz 的 "2D Goal Pose" 默认发到这里；RViz Fixed Frame 通常是 map，
-    # 本节点会用 TF 把它换算到 output_frame（需要 map->odom，即重定位链路在跑）
-    goal_topic: "/goal_pose"
+    # ★ 位置点导航（nav_goal_dispatch）时，目标必须走专用话题，不能直接订阅
+    #   /goal_pose：否则 RViz 一点目标，MCU 就绕过整条规划路径直接冲终点。
+    #   nav_goal_dispatch 把 lookahead 位置点发到 /mcu_bridge/target_pose。
+    goal_topic: "/mcu_bridge/target_pose"
 
     # ---- 发给 MCU 的坐标约定（2026-10-31 与 MCU 侧确认）------------------
     # 雷达（LIO odom）内部是 ROS 标准：x 前、y **左**、yaw **逆时针**正。
@@ -47,9 +48,14 @@ mcu_bridge:
     # ---- 发送频率 --------------------------------------------------------
     publish_rate_hz: 50.0     # 当前位置帧
     target_rate_hz: 10.0      # 目标位置帧（目标很少变，不需要 50 Hz）
-    # 目标帧最多再发多少秒：收到 /goal_pose 后连续发这么久就停（MCU 侧保持最后目标）。
+    # 目标帧最多再发多少秒：收到新目标后连续发这么久就停（MCU 侧保持最后目标）。
     # 0 = 永远重复发（旧行为）。想手动清掉目标：ros2 topic pub --once /mcu_bridge/clear std_msgs/msg/Empty {}
     target_hold_sec: 5.0
+    # ★ 安全超时：超过这么多秒没收到新目标，就改发“当前位姿”作为目标，让 MCU
+    #   停在原地。MCU 本身是“保持最后目标”，没有这个兜底时本机断网/dispatcher
+    #   崩溃会让车继续冲最后一个 lookahead 点。连续跟踪 10 Hz 刷新，正常不会触发。
+    #   0 = 关闭（保持旧行为）。
+    target_timeout_stop: 0.6
 
     # ---- 帧格式（0x7E … 0x21）-------------------------------------------
     current_id: 1             # 0x01

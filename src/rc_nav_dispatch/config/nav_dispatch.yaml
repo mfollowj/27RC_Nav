@@ -1,0 +1,50 @@
+# ============================================================================
+#  nav_goal_dispatch：RViz 2D Goal Pose -> Nav2 planner -> 位置点 -> mcu_bridge
+# ============================================================================
+#  * 只做规划（planner_server），不启 controller_server / bt_navigator；
+#  * 连续跟踪：沿路径取 lookahead 点，目标 yaw = 路径切线；
+#  * 终点分两段：先到点（yaw 保持路径切线），再原地转到 goal yaw；
+#  * 开机一次性重定位：由 reloc_bridge --once 提供 map->odom，之后不再改。
+# ============================================================================
+nav_goal_dispatch:
+  ros__parameters:
+    map_frame: "map"
+    base_frame: "base_link"
+
+    goal_topic: "/goal_pose"
+    plan_topic: "/plan"
+    planner_action: "/compute_path_to_pose"
+    planner_id: "GridBased"
+
+    # mcu_bridge 不能再直接订阅 /goal_pose，否则会绕过整条路径。
+    mcu_target_topic: "/mcu_bridge/target_pose"
+    mcu_clear_topic: "/mcu_bridge/clear"
+    mcu_status_topic: "/mcu_bridge/status"
+    reloc_status_topic: "/reloc_status"
+
+    status_topic: "/nav_dispatch/status"
+    cancel_topic: "/nav_dispatch/cancel"
+
+    control_rate_hz: 10.0
+    lookahead: 0.60            # m；lookahead 模式用
+    # polyline：路径按弧长抽稀 + RDP 简化成关键折线点，逐点走、到点再切下一个
+    waypoint_mode: "polyline"
+    waypoint_spacing: 0.80     # m；先按弧长抽稀（0=不抽）
+    simplify_epsilon: 0.25     # m；RDP 简化阈值（越大点越少）
+    arrival_xy: 0.12           # m；折线点到达阈值
+    waypoint_timeout: 30.0     # s；单点超时
+
+    # 终点两段：到点容差 + 原地转容差
+    final_arrival_xy: 0.06     # m
+    final_arrival_yaw_deg: 3.0
+
+    # 偏离路径重规划
+    replan_deviation: 0.40     # m
+    replan_interval: 1.0       # s，重规划最小间隔
+
+    tf_timeout: 0.5            # s，map->base_link 超时即停
+    require_reloc: false       # 4-DOF 链路：prior_map_localizer 不发 applied=1；由 TF/serial 兜底
+    stop_on_reloc_loss: false  # 4-DOF 的 /reloc_status 没有 APPLIED/TRACKING 语义
+    stop_on_serial_loss: true
+
+    dry_run: false             # true = 只打目标，不发 /mcu_bridge/target_pose

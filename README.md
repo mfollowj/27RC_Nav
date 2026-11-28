@@ -6,7 +6,7 @@
 
 ## 仓库在做什么
 
-- 导航主链：Mid-360 点云与 IMU → 抽稀 → FAST-LIVO2（无视觉模式）→ TEASER++／VGICP 重定位 → Nav2。
+- 导航主链：Mid-360 原始点云与 IMU → FAST-LIVO2（无视觉模式）→ TEASER++／VGICP 重定位 → Nav2。
 - 导航仿真：Gazebo Classic 场地、omni4 四全向轮机器人和 Mid-360 插件；与真机共用 LIO 参数及重定位实现。
 - V3 双车场景：Fortress 中的 BR／TR `video_v2` 仿真原型，保留麦轮滚子、普通轮和机构；入口为 `./sim_robots.sh`。
 - 小机器人串口链：LIO 当前位姿与 RViz 目标点 → `mcu_bridge` → MCU。该入口由 MCU 执行位置闭环；Nav2 导航另由 `real_nav.sh` 启动。
@@ -57,15 +57,15 @@ cd SCU27RC_Nav
 source env.sh
 ```
 
-默认仿真保留旧场地，用于衔接原有先验图流程。先建图，再在另一终端遥控与存图；存图完成后停止建图和遥控，再启动导航：
+默认仿真保留旧场地，用于衔接原有先验图流程。建图的落盘方式和 getting_relocal 一致：FAST-LIVO2 在**退出时**才把整张图写出来，所以顺序是「走完 → Ctrl-C → 自动加工 → 导航」。Ctrl-C 之后 `sim_map.sh` 会**自动**接着降采样、出 2D 代价地图和体检（等价于原来的 `sim_save_map.sh`），不用再单独敲一条命令：
 
 ```bash
-./sim_map.sh                         # 终端 A
+./sim_map.sh                         # 终端 A：建图；Ctrl-C 后自动加工
 ./sim_teleop.sh                      # 终端 B，慢速走过待导航区域
-./sim_save_map.sh                    # 终端 C，保持 A 运行，保存默认 prior 地图
-# 停止 A、B 后，在仓库根目录运行
-./sim_nav.sh
+./sim_nav.sh                         # 加工完成后启动导航
 ```
+
+只想建图、暂不加工：`./sim_map.sh --no-save`；想用别的名字/参数重做加工：`./sim_save_map.sh mymap`。
 
 **国内 V3 征求意见稿场地**通过 `./sim_map.sh field:=cn_v3_draft` 显式选择。切换场地后重新制作匹配的点云与栅格地图，按 [地图与场地更新](docs/maps.md) 启动；V3 场地名称与旧先验图是两类资源。
 

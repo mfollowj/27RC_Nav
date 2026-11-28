@@ -1,31 +1,41 @@
 #!/usr/bin/env bash
-# 真机·建图：Livox Mid-360 驱动 + 抽稀 + FAST-LIVO2(无视觉) + 全程地图累积器 + RViz
-#    走完场地后另开终端：./real_save_map.sh
+# 真机·建图：Livox Mid-360 驱动 + FAST-LIVO2(无视觉) + RViz
 #
-#    ./real_map.sh                         # 起驱动+建图（GUI 用 RViz）
+#   走完场地后 Ctrl-C：FAST-LIVO2 退出时写出
+#       third_party/fast_livo/Log/PCD/all_raw_points.pcd
+#   随后本脚本直接将其复制到项目根目录 Log/ 下，并转为 2D 代价地图：
+#       Log/all_raw_points.pcd
+#       Log/prior_costmap.{pgm,yaml,meta.json}
+#
+#   用法：
+#    ./real_map.sh                         # 建图 + 退出后复制 PCD 并转代价地图
+#    ./real_map.sh --no-save               # 只建图，不复制/转图
+#    RC_IMU_HEIGHT=0.30 ./real_map.sh      # 指定 IMU 离地高度（默认 0.30，单位米）
 #    ./real_map.sh rviz:=false             # 不开 RViz
-#    ./real_map.sh livox_driver:=false     # 驱动已在别的终端跑（前端复用）
-#
-#  ★ 上车前先确认雷达有数据：ros2 topic hz /livox/lidar（应 15 Hz）、/livox/imu（应 200 Hz）
+#    ./real_map.sh livox_driver:=false     # 驱动已在别的终端跑
 set +u
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-# 私有 DDS 域(42) + 私有 Gazebo 端口(11355) + 全部环境依赖，说明见 env.sh
 source "${ROOT}/env.sh" || exit
 echo "[环境] ROS_DOMAIN_ID=${ROS_DOMAIN_ID}  GAZEBO_MASTER_URI=${GAZEBO_MASTER_URI}"
 ROOT_REAL="${ROOT}/robot"
+LIO_PCD="${RC_LIO_PCD:-${ROOT}/third_party/fast_livo/Log/PCD/all_raw_points.pcd}"
+LOG_DIR="${ROOT}/Log"
+IMU_H="${RC_IMU_HEIGHT:-0.30}"
 
-# 真机上的"只能有一套"自检：两个驱动同时连一台雷达会把时间戳搞乱
-# （实测：LiDAR 时间戳倒退、LIO 丢弃全部 IMU、位姿乱跳）
-#  ★ 这个检查按**进程名**判，与 ROS_DOMAIN_ID 无关；而 ./check_lidar.sh 是按 **ROS 图** 判
-#    （分域）。两者结论不一致，通常就是"驱动在别的域里跑"：
-#    域 42（本项目）ROS 图空着  <->  这里说进程已经在跑。
+SAVE_AFTER="${RC_SAVE_AFTER:-1}"
 _rc_force=0
 [ "${RC_FORCE:-0}" = "1" ] && _rc_force=1
 _rc_args=()
 for _a in "$@"; do
-    if [ "${_a}" = "--force" ]; then _rc_force=1; else _rc_args+=("${_a}"); fi
+    case "${_a}" in
+        --force)             _rc_force=1 ;;
+        --no-save|--no_save) SAVE_AFTER=0 ;;
+        --save)              SAVE_AFTER=1 ;;
+        *)                   _rc_args+=("${_a}") ;;
+    esac
 done
 set -- "${_rc_args[@]}"
+
 START_DRIVER="${RC_DRIVER:-true}"
 for _a in "$@"; do
     case "${_a}" in livox_driver:=*) START_DRIVER="${_a#livox_driver:=}" ;; esac
@@ -37,19 +47,56 @@ fi
 PIDS=$(pgrep -f "${PATTERN}" 2>/dev/null)
 if [ -n "${PIDS}" ]; then
   echo "[注意] 本机已有雷达驱动/LIO 进程在跑（按进程名判，与 ROS 域无关）："
-  pgrep -af 'livox_ros_driver2_node|fastlivo_mapping|fastlio_mapping|livox_preprocess' | sed 's/^/    /'
+  pgrep -af 'livox_ros_driver2_node|fastlivo_mapping|fastlio_mapping' | sed 's/^/    /'
   for pid in ${PIDS}; do
     d=$(tr '\0' '\n' < /proc/${pid}/environ 2>/dev/null | grep '^ROS_DOMAIN_ID=' | cut -d= -f2)
     echo "    -> pid ${pid} 的 ROS_DOMAIN_ID=${d:-<未设=0>}（本项目用 ${ROS_DOMAIN_ID}）"
   done
-  echo "  两套驱动的风险：① 同域会互相污染；② 同一台雷达被两个进程抢 UDP 口。"
-  echo "  若它是你自己另起的、或不在本项目域里、确认不冲突，可强制继续："
-  echo "      RC_FORCE=1 ./real_map.sh        # 或 ./real_map.sh --force"
-  echo "  先想确认它到底在哪个域、有没有数据： ./check_lidar.sh"
-  if [ "${_rc_force}" != "1" ]; then echo "[中止] 未强制继续。"; exit 1; fi
+  if [ "${_rc_force}" != "1" ]; then
+    echo "[中止] 未强制继续。确认无冲突可用：./real_map.sh --force"
+    exit 1
+  fi
   echo "  [RC_FORCE] 已忽略上面的进程，继续启动。"
 fi
 
-echo "启动真机建图（另开终端：./real_save_map.sh 存图）"
-exec ros2 launch "${ROOT_REAL}/launch/real_mapping.launch.py" \
-     livox_driver:="${RC_DRIVER:-true}" rviz:="${RC_RVIZ:-true}" "$@"
+mkdir -p "${LOG_DIR}"
+if [ "${SAVE_AFTER}" = "1" ]; then
+    echo "启动真机建图：走完场地后 Ctrl-C，将自动复制 PCD 到 Log/ 并生成代价地图（--no-save 可关闭）"
+else
+    echo "启动真机建图：走完场地后 Ctrl-C（已用 --no-save 关闭自动转图）"
+fi
+
+_T0=$(date +%s)
+_LAUNCH_PID=""
+_rc_on_sig() { [ -n "${_LAUNCH_PID}" ] && kill -"${1}" "${_LAUNCH_PID}" 2>/dev/null; }
+trap '_rc_on_sig INT' INT
+trap '_rc_on_sig TERM' TERM
+env --default-signal ros2 launch "${ROOT_REAL}/launch/real_mapping.launch.py" \
+     livox_driver:="${RC_DRIVER:-true}" rviz:="${RC_RVIZ:-true}" "$@" &
+_LAUNCH_PID=$!
+wait "${_LAUNCH_PID}"; _RC=$?
+while kill -0 "${_LAUNCH_PID}" 2>/dev/null; do wait "${_LAUNCH_PID}"; _RC=$?; done
+trap - INT TERM
+
+if [ "${SAVE_AFTER}" != "1" ]; then
+    exit "${_RC}"
+fi
+
+if [ -s "${LIO_PCD}" ] && [ "$(stat -c %Y "${LIO_PCD}")" -ge "${_T0}" ]; then
+    echo ""
+    echo "================ 建图结束，复制到 Log/ 并生成代价地图 ================"
+    cp -f "${LIO_PCD}" "${LOG_DIR}/all_raw_points.pcd"
+    echo "  PCD -> ${LOG_DIR}/all_raw_points.pcd ($(du -h "${LOG_DIR}/all_raw_points.pcd" | cut -f1))"
+    ARGS=(--cloud "${LOG_DIR}/all_raw_points.pcd"
+          -o "${LOG_DIR}/prior_costmap"
+          --imu-height "${IMU_H}" --h-min 0.15 --h-max 2.0 --resolution 0.05)
+    if [ -s "${LOG_DIR}/prior_traj.txt" ] && [ "$(stat -c %Y "${LOG_DIR}/prior_traj.txt}")" -ge "${_T0}" ]; then
+        ARGS+=(--trajectory "${LOG_DIR}/prior_traj.txt")
+    fi
+    python3 "${ROOT_REAL}/scripts/map3d_to_costmap.py" "${ARGS[@]}" \
+        && python3 "${ROOT_REAL}/scripts/map_sanity_check.py" "${LOG_DIR}/prior_costmap.yaml" || true
+else
+    echo ""
+    echo "[跳过] 没找到本次新建的 ${LIO_PCD}（可能未初始化或被强杀）"
+fi
+exit "${_RC}"

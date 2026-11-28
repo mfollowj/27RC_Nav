@@ -92,6 +92,10 @@ class McuBridge(Node):
         self.declare_parameter('publish_poses', True)
         # 目标帧保持时间（秒）：收到 /goal_pose 后最多再发这么久；0 = 永远重复发
         self.declare_parameter('target_hold_sec', 5.0)
+        # 目标安全超时（秒）：超过这么久没收到新目标，就把“当前位姿”当目标发，
+        # 让 MCU 停在原地。0 = 关闭（保持旧行为：一直保持最后目标）。
+        # 连续跟踪时 dispatcher 10 Hz 刷新，正常不会触发；本机断网/节点崩了才触发。
+        self.declare_parameter('target_timeout_stop', 0.0)
         # 旧速度帧（可选）：一个进程同时发位置和速度时用
         self.declare_parameter('enable_velocity', False)
         self.declare_parameter('cmd_vel_topic', '/cmd_vel')
@@ -126,6 +130,7 @@ class McuBridge(Node):
         self.yaw_sign = 1.0 if int(g('yaw_sign').value) >= 0 else -1.0
         self.publish_poses = bool(g('publish_poses').value)
         self.target_hold_sec = float(g('target_hold_sec').value)
+        self.target_timeout_stop = float(g('target_timeout_stop').value)
         self.enable_velocity = bool(g('enable_velocity').value)
         self.velocity_rate = float(g('velocity_rate_hz').value)
         self.velocity_timeout = float(g('velocity_timeout').value)
@@ -174,6 +179,7 @@ class McuBridge(Node):
         # 手动清掉目标：ros2 topic pub --once /mcu_bridge/clear std_msgs/msg/Empty {}
         self.create_subscription(Empty, '~/clear', self._on_clear, 10)
         self._target_dropped = False
+        self._target_timed_out = False
         if self.odom_topic:
             self.create_subscription(Odometry, self.odom_topic,
                                      self._on_odom, 20)
@@ -259,6 +265,7 @@ class McuBridge(Node):
             self.get_logger().info('收到 /mcu_bridge/clear，停止发送目标帧')
         self.target = None
         self._target_dropped = True
+        self._target_timed_out = False
 
     def _on_goal(self, msg):
         frame = (msg.header.frame_id or self.output_frame).lstrip('/')
@@ -287,6 +294,7 @@ class McuBridge(Node):
         self.target_frame = frame
         self.target_stamp = time.monotonic()
         self._target_dropped = False
+        self._target_timed_out = False
         self._last_goal_ok = self.target_stamp
         # 有的工具会以高频重复发布同一个目标，只在真的变了的时候打日志
         changed = (old is None
@@ -326,6 +334,18 @@ class McuBridge(Node):
     def _send_target(self):
         if self.target is None:
             return
+        # 安全超时：dispatcher 不再刷新目标时，用当前位姿当目标，让 MCU 停在原地。
+        # 这是“MCU 保持最后目标”前提下，防止本机断网/节点崩溃后继续冲最后一点的兜底。
+        if self.target_timeout_stop > 0.0 and not self._target_timed_out:
+            if time.monotonic() - self.target_stamp > self.target_timeout_stop:
+                cur = self._current_pose()
+                if cur is not None:
+                    self.target = cur
+                    self.target_stamp = time.monotonic()
+                    self._target_timed_out = True
+                    self.get_logger().warn(
+                        '目标 %.2f s 未更新，改发当前位姿作为停止目标'
+                        % self.target_timeout_stop)
         if (self.target_hold_sec > 0.0 and
                 time.monotonic() - self.target_stamp > self.target_hold_sec):
             # 目标已经发够时间了：停发，MCU 侧保持最后一次收到的目标

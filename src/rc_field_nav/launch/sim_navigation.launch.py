@@ -5,7 +5,7 @@
 与真机 **同构**（M3）：和 `robot/launch/real_relocalization.launch.py` 走同一条链路：
 
     Gazebo (Livox Mid-360 + IMU)
-        ├─ /livox/lidar ─> livox_preprocess -> /livox/lidar_filtered ─┐
+        ├─ /livox/lidar （原始 CustomMsg，不抽稀）────────────────────┤
         └─ /livox/imu ────────────────────────────────────────────────┤
                                                                       v
     先验图 maps/prior_map.pcd ─> teaser_gicp_node ─> /icp_result (map←livox)
@@ -63,8 +63,6 @@ REPO_ROOT = _find_repo_root()
 # ★ robot / simulation 共用参数与脚本。
 SHARED_LIVO_CONFIG = os.path.join(REPO_ROOT, 'config', 'livo_mid360.yaml')
 SHARED_CAMERA_CONFIG = os.path.join(REPO_ROOT, 'config', 'camera_pinhole.yaml')
-PREPROCESS_SCRIPT = os.path.join(REPO_ROOT, 'robot', 'scripts',
-                                 'livox_preprocess.py')
 BRIDGE_SCRIPT = os.path.join(REPO_ROOT, 'robot', 'scripts', 'reloc_bridge.py')
 
 # 仿真车几何（与 urdf 默认值一致，改了 urdf 的 mount 就要同步改这里）：
@@ -125,9 +123,7 @@ def generate_launch_description():
     reinit_trans = LaunchConfiguration('reinit_trans_thre')
     reinit_rot = LaunchConfiguration('reinit_rot_thre')
 
-    preprocess = LaunchConfiguration('preprocess')
-    points_per_frame = LaunchConfiguration('points_per_frame')
-    rate = LaunchConfiguration('rate')
+    lid_topic = LaunchConfiguration('lid_topic')
 
     reloc_period = LaunchConfiguration('reloc_period')
     initial_pose = LaunchConfiguration('initial_pose')
@@ -191,11 +187,8 @@ def generate_launch_description():
                               description='稳定重定位与已生效位姿差超过它就重建体素地图 (m)'),
         DeclareLaunchArgument('reinit_rot_thre', default_value='15.0'),
 
-        # 雷达抽稀/滤波：与真机同一个节点、同一组默认值
-        DeclareLaunchArgument('preprocess', default_value='true'),
-        DeclareLaunchArgument('points_per_frame', default_value='4000'),
-        DeclareLaunchArgument('rate', default_value='15.0',
-                              description='抽稀输出帧率 Hz（与真机 15 Hz 一致）'),
+        # 雷达点云直连 LIO（不抽稀），与真机同一条链路
+        DeclareLaunchArgument('lid_topic', default_value='/livox/lidar'),
 
         # 旧 4-DOF 定位器参数（reloc_impl:=voxel 时才有意义）
         DeclareLaunchArgument('reloc_period', default_value='6.0',
@@ -219,16 +212,6 @@ def generate_launch_description():
                           'x': x, 'y': y, 'z': z, 'yaw': yaw}.items(),
     )
 
-    # ---------------- 2) 雷达抽稀/滤波（与真机同一节点） ----------------
-    pre = ExecuteProcess(
-        output='screen', condition=IfCondition(preprocess),
-        cmd=['python3', PREPROCESS_SCRIPT,
-             '--in-topic', '/livox/lidar',
-             '--out-topic', '/livox/lidar_filtered',
-             '--points-per-frame', points_per_frame,
-             '--rate', rate],
-    )
-
     # ---------------- 3) 6-DOF 全局重定位：直接吃原始 CustomMsg（与 odom 无关） ----------------
     teaser = Node(
         package='relocalization', executable='teaser_gicp_node', name='teaser_gicp_node',
@@ -244,7 +227,7 @@ def generate_launch_description():
                      'publish_after_converged': publish_after}],
     )
 
-    # map←livox -> map←base + 稳定性过滤 + map->odom（与真机同一个脚本）
+    # map←livox -> map←base + 启动一次性校准 map->odom（与真机同一个脚本）
     bridge = ExecuteProcess(
         output='screen', condition=IfCondition(use_teaser),
         cmd=['python3', BRIDGE_SCRIPT,
@@ -258,13 +241,11 @@ def generate_launch_description():
              '--stable-count', stable_count,
              '--stable-trans', stable_trans,
              '--stable-rot', stable_rot,
-             '--min-change-trans', min_change_trans,
-             '--min-change-rot', min_change_rot,
              # 仿真时间：TF 与 dt 判据都走 /clock，和 Nav2/LIO 保持同一时间基准
              '--ros-args', '-p', 'use_sim_time:=true'],
     )
 
-    # ---------------- 4) FAST-LIVO2：先验图跟踪模式（等 /relocalization_result 播种） ----------------
+    # ---------------- 4) FAST-LIVO2：纯 LIO 模式 ----------------
     livo = Node(
         package='fast_livo', executable='fastlivo_mapping', name='laserMapping',
         output='screen',
@@ -274,11 +255,8 @@ def generate_launch_description():
                     # 共用 yaml 按"真机倒装"写：仿真 IMU 没翻、话题不同，覆盖回来
                     {'extrin_calib': {'extrinsic_R': SIM_EXTRINSIC_R}},
                     {'common': {'imu_topic': '/livox/imu'}},
-                    {'locate_in_prior_map': True},
-                    {'prior_map_path': prior_map},
-                    {'allow_map_reinit': True},
-                    {'map_reinit_trans_thre': reinit_trans},
-                    {'map_reinit_rot_thre': reinit_rot}],
+                    {'common': {'lid_topic': lid_topic}},
+                    {'locate_in_prior_map': False}],
     )
 
     # ---------------- 4b) 旧 4-DOF 定位器（reloc_impl:=voxel，A/B 对比用） ----------------
@@ -342,7 +320,6 @@ def generate_launch_description():
     # 在 sim 包进来之前先把用户给的 rviz 存起来
     ld.add_action(SetLaunchConfiguration('rviz_self', rviz))
     ld.add_action(sim)
-    ld.add_action(TimerAction(period=8.0, actions=[pre]))
     # 重定位先起（LIO 在等它的结果），但必须等雷达出数据
     ld.add_action(TimerAction(period=12.0, actions=[teaser, bridge]))
     ld.add_action(TimerAction(period=14.0, actions=[livo, localizer, localizer_auto]))

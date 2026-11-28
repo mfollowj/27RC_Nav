@@ -28,7 +28,7 @@
 
 ```text
 根目录 sim_*.sh / real_*.sh → env.sh → 对应 launch
-雷达 + IMU → 抽稀 → FAST-LIVO2 → 局部里程计与点云
+雷达 + IMU → FAST-LIVO2 → 局部里程计与点云
 先验 PCD + 当前点云 → TEASER++/VGICP → reloc_bridge → map→odom
 栅格图 + TF + 感知数据 → Nav2 → /cmd_vel → 底盘执行
 ```

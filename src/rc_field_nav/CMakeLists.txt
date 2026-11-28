@@ -31,6 +31,7 @@ install(PROGRAMS
         scripts/save_cloud_pcd.py
         scripts/map3d_to_costmap.py
         scripts/map_sanity_check.py
+        scripts/downsample_pcd.py
         scripts/save_prior_map.sh
         # ---- 先验地图导航（导航中持续重定位 -> map->odom） ----
         scripts/prior_map_localizer.py

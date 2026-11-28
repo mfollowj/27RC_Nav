@@ -5,7 +5,7 @@
 #  用法：
 #      ./check_lidar.sh                 # 默认 /livox/lidar + /livox/imu
 #      ./check_lidar.sh --secs 10       # 采样更久（默认 6 s）
-#      LIDAR_TOPIC=/livox/lidar_filtered ./check_lidar.sh     # 换话题
+#      LIDAR_TOPIC=/livox/lidar ./check_lidar.sh     # 换话题
 #
 #  它按 6 步查（每步 PASS/FAIL，最后给总判定与退出码 0/1）：
 #      0 环境（ROS_DOMAIN_ID / GAZEBO_MASTER_URI / 节点数）
@@ -181,9 +181,17 @@ for topic, b in res.items():
     if b['acc'] or b['gyr']:
         if b['acc']:
             acc = float(np.mean(b['acc'])); gyr = float(np.mean(b['gyr'])) if b['gyr'] else -1
-            good = 8.5 < acc < 11.0
-            print('  [%s] %s：%d 条 / %.0f Hz；加速度模长 %.2f m/s^2（静止应 ~9.8）%s；角速度模长 %.3f rad/s'
-                  % ('PASS' if good else 'FAIL', topic, b['n'], b['n'] / secs, acc,
+            # 单位有两套：livox_ros_driver2 把雷达 IMU 的加速度按 **g** 直接塞进
+            # sensor_msgs/Imu（静止 ≈1.0）；仿真插件是标准 m/s^2（静止 ≈9.8）。
+            # 两种都算正常，否则真机静止时会一直误报"不像重力"。
+            if 0.85 < acc < 1.15:
+                good, unit, exp = True, 'g', '静止应 ~1 g'
+            elif 8.5 < acc < 11.0:
+                good, unit, exp = True, 'm/s^2', '静止应 ~9.8 m/s^2'
+            else:
+                good, unit, exp = False, 'm/s^2', '静止应 ~9.8 m/s^2 或 ~1 g'
+            print('  [%s] %s：%d 条 / %.0f Hz；加速度模长 %.2f %s（%s）%s；角速度模长 %.3f rad/s'
+                  % ('PASS' if good else 'FAIL', topic, b['n'], b['n'] / secs, acc, unit, exp,
                      '' if good else ' <- 不像重力，检查 IMU 标定/坐标系', gyr))
         else:
             print('RES WARN %s：%d 条，但没解析出 IMU 字段' % (topic, b['n']))

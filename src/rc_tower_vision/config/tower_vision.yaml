@@ -9,7 +9,7 @@
 rc_tower_vision:
   ros__parameters:
     # ---- 1. 算法包路径（直接复用 LH_shiJue，无需拷贝权重或重复维护算法代码）----
-    vision_pkg_root: "/home/rc_kfs/ITEM/LH_shiJue"
+    vision_pkg_root: "~/ITEM/LH_shiJue"
     v6_config_path: ""                 # 留空默认读 <vision_pkg_root>/configs/d435i_4dpose.yaml
     weights_path: ""                   # 留空默认读 <vision_pkg_root>/weights/best.pt
 

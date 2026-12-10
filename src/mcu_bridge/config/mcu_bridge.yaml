@@ -62,9 +62,12 @@ mcu_bridge:
     target_id: 2              # 0x02
     sof: 126                  # 0x7E
     eof: 33                   # 0x21
-    # true  = 帧头后面有 1 字节 ID，帧长 15（已和用户确认，当前/目标各用 0x01/0x02）
-    # false = 没有 ID 字节，帧长 14（= 旧 send_data.py 的格式，只能发当前帧）
+    # true  = 帧头后面有 1 字节 ID（当前/目标各用 0x01/0x02）
+    # false = 没有 ID 字节
     with_id: true
+    # true  = ID 后面有 1 字节数据长度（0x0C = 12，总帧长 16：0x7E|ID|LEN|x|y|w|0x21）
+    # false = 无长度字节（旧 15 字节格式）
+    with_length: true
     pos_scale: 10000.0        # 米 -> int32
     ang_scale: 10000.0        # 弧度 -> int32
     byte_order: "big"         # 大端

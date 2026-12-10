@@ -80,6 +80,7 @@ class McuBridge(Node):
         self.declare_parameter('sof', SOF_POS)
         self.declare_parameter('eof', EOF_POS)
         self.declare_parameter('with_id', True)
+        self.declare_parameter('with_length', True)
         self.declare_parameter('pos_scale', 10000.0)
         self.declare_parameter('ang_scale', 10000.0)
         self.declare_parameter('byte_order', 'big')
@@ -121,6 +122,7 @@ class McuBridge(Node):
         self.sof = int(g('sof').value) & 0xFF
         self.eof = int(g('eof').value) & 0xFF
         self.with_id = bool(g('with_id').value)
+        self.with_length = bool(g('with_length').value)
         self.pos_scale = float(g('pos_scale').value)
         self.ang_scale = float(g('ang_scale').value)
         self.byte_order = str(g('byte_order').value)
@@ -150,7 +152,8 @@ class McuBridge(Node):
         build_position_frame(self.current_id, 0.0, 0.0, 0.0,
                              self.pos_scale, self.ang_scale,
                              self.byte_order, self.with_id,
-                             self.sof, self.eof)
+                             self.sof, self.eof,
+                             with_length=self.with_length)
 
         # ---------------- 状态 ----------------
         self.target = None            # (x, y, yaw) in output_frame
@@ -203,7 +206,8 @@ class McuBridge(Node):
             '| x/y/yaw ×%.0f/%.0f %s | dry_run=%s'
             % (self.port, self.base_frame, self.output_frame,
                self.rate, self.target_rate,
-               '[ID] ' if self.with_id else '',
+               ('%s%s' % ('[ID] ' if self.with_id else '',
+                          '[LEN] ' if self.with_length else '')),
                self.sof, self.pos_scale, self.eof,
                self.pos_scale, self.ang_scale, self.byte_order,
                self.dry_run))
@@ -326,7 +330,7 @@ class McuBridge(Node):
         frame = build_position_frame(
             self.current_id, mcu[0], mcu[1], mcu[2],
             self.pos_scale, self.ang_scale, self.byte_order, self.with_id,
-            self.sof, self.eof)
+            self.sof, self.eof, with_length=self.with_length)
         self._write(frame, 'current')
         if self.publish_poses:
             self._publish_pose(self.pub_current, pose)   # 调试话题仍用 odom 系
@@ -359,7 +363,7 @@ class McuBridge(Node):
         frame = build_position_frame(
             self.target_id, mcu[0], mcu[1], mcu[2],
             self.pos_scale, self.ang_scale, self.byte_order, self.with_id,
-            self.sof, self.eof)
+            self.sof, self.eof, with_length=self.with_length)
         self._write(frame, 'target')
         if self.publish_poses:
             self._publish_pose(self.pub_target, self.target)   # 调试话题仍用 odom 系

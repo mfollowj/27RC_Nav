@@ -11,29 +11,36 @@ from mcu_bridge.frame import (  # noqa: E402
 
 
 def test_current_frame_vector():
-    """1.0, 2.0, 0.5 rad @ scale 10000，大端，带 ID。"""
+    """1.0, 2.0, 0.5 rad @ scale 10000，大端，带 ID + LEN(0x0C)，共 16 字节。"""
     frame = build_position_frame(0x01, 1.0, 2.0, 0.5)
-    assert len(frame) == 15, len(frame)
-    assert frame == bytes.fromhex('7E 01 00002710 00004E20 00001388 21'), frame.hex()
+    assert len(frame) == 16, len(frame)
+    assert frame == bytes.fromhex('7E 01 0C 00002710 00004E20 00001388 21'), frame.hex()
 
 
 def test_target_frame_vector():
     frame = build_position_frame(0x02, -1.0, 0.0, -0.5)
-    assert frame[0] == 0x7E and frame[1] == 0x02 and frame[-1] == 0x21
+    assert frame[0] == 0x7E and frame[1] == 0x02 and frame[2] == 0x0C and frame[-1] == 0x21
     x, y, yaw = decode_position_frame(frame)[1:]
     assert (x, y, yaw) == (-10000, 0, -5000), (x, y, yaw)
 
 
+def test_without_length_legacy_15b():
+    frame = build_position_frame(0x01, 1.0, 2.0, 0.5, with_length=False)
+    assert len(frame) == 15
+    assert frame == bytes.fromhex('7E 01 00002710 00004E20 00001388 21'), frame.hex()
+    assert decode_position_frame(frame, with_length=False) == (0x01, 10000, 20000, 5000)
+
+
 def test_without_id_matches_table_offsets():
-    frame = build_position_frame(0x01, 1.0, 2.0, 0.5, with_id=False)
+    frame = build_position_frame(0x01, 1.0, 2.0, 0.5, with_id=False, with_length=False)
     assert len(frame) == 14
     assert frame == bytes.fromhex('7E 00002710 00004E20 00001388 21'), frame.hex()
-    assert decode_position_frame(frame, with_id=False)[0] is None
+    assert decode_position_frame(frame, with_id=False, with_length=False)[0] is None
 
 
 def test_little_endian():
     frame = build_position_frame(0x01, 1.0, 2.0, 0.5, byte_order='little')
-    assert frame[2:6] == bytes.fromhex('10270000'), frame.hex()
+    assert frame[3:7] == bytes.fromhex('10270000'), frame.hex()
     assert decode_position_frame(frame, byte_order='little')[1] == 10000
 
 

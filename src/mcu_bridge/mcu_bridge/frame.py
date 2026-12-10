@@ -7,15 +7,14 @@
    offset  field  type     meaning
    0       SOF    uint8    0x7E
    1       ID     uint8    0x01 = 当前位置 / 0x02 = 目标位置
-   2..5    x      int32    大端，米 × pos_scale（默认 10000）
-   6..9    y      int32    大端，米 × pos_scale
-   10..13  yaw    int32    大端，弧度 × ang_scale（默认 10000）
-   14      EOF    uint8    0x21
+   2       LEN    uint8    数据长度（payload 字节数，固定 12 = 0x0C）
+   3..6    x      int32    大端，米 × pos_scale（默认 10000）
+   7..10   y      int32    大端，米 × pos_scale
+   11..14  yaw    int32    大端，弧度 × ang_scale（默认 10000）
+   15      EOF    uint8    0x21
 
-   共 15 字节。`with_id=False` 时**没有 ID 字节**：x 从字节 1 开始、EOF 在字节 13
-   （共 14 字节），与协议表格里 1~4 / 5~8 / 9~12 / 13 的偏移完全一致。
-   两种都实现是因为文档的偏移表没给 ID 字节留位置，而文字说明又明确写了
-   "帧头后面 0x01/0x02 区分当前/目标" —— 用 with_id 开关兼容，默认 True。
+   共 16 字节（`with_id=True, with_length=True`）。
+   可用 `with_id` / `with_length` 开关兼容旧 15 字节（无 LEN）或 14 字节（无 ID/LEN）。
 
 2) 速度帧（旧协议，/home/rc/1ARC/mcu_call 那套）—— 0x5A ... 0xED
    ------------------------------------------------------------
@@ -29,14 +28,27 @@
 import math
 import struct
 
-# ---- 位置帧 ---------------------------------------------------------------
+# ---- 位置帧与行为动作帧 ----------------------------------------------------
 SOF_POS = 0x7E
 EOF_POS = 0x21
-MSG_ID_CURRENT = 0x01
-MSG_ID_TARGET = 0x02
+MSG_ID_CURRENT = 0x01      # 当前位置 (x, y, yaw)
+MSG_ID_TARGET = 0x02       # 目标位置 (x, y, yaw)
+MSG_ID_PICK_BLOCK = 0x03   # 传递区夹取/接取物块或五色石 (param1=item_type, param2=slot)
+MSG_ID_PLACE_BLOCK = 0x04  # 指定高度放置物块 (param1=height_mm, param2=layer_idx)
+MSG_ID_FLIP_TOP = 0x05     # 翻转塔顶 180° 并放回原塔 (param1=target_height_mm)
+MSG_ID_PLACE_STONE = 0x06  # 将五色石安放至 L2 中央基座
+MSG_ID_CLIMB_L2 = 0x07     # L1 <-> L2 攀爬切换 (param1=+1 上 L2, -1 下 L1)
 
+ACTION_PAYLOAD_SIZE = 12   # 与位置帧同宽：3 个 int32 (param1, param2, param3)
+
+POS_PAYLOAD_SIZE = 12
+POS_FRAME_SIZE_WITH_ID_LEN = 16
 POS_FRAME_SIZE_WITH_ID = 15
 POS_FRAME_SIZE_NO_ID = 14
+
+
+def pos_frame_size(with_id=True, with_length=True):
+    return 1 + (1 if with_id else 0) + (1 if with_length else 0) + POS_PAYLOAD_SIZE + 1
 
 # ---- 速度帧（旧协议，保留兼容） -------------------------------------------
 SOF_VEL = 0x5A
@@ -94,7 +106,7 @@ def _byte_order_prefix(byte_order):
 def build_position_frame(msg_id, x, y, yaw,
                          pos_scale=10000.0, ang_scale=10000.0,
                          byte_order="big", with_id=True,
-                         sof=SOF_POS, eof=EOF_POS):
+                         sof=SOF_POS, eof=EOF_POS, with_length=True):
     """打包一帧位置帧（x/y 米，yaw 弧度），返回 bytes。"""
     prefix = _byte_order_prefix(byte_order)
     payload = struct.pack(
@@ -106,18 +118,20 @@ def build_position_frame(msg_id, x, y, yaw,
     head = bytes((sof & 0xFF,))
     if with_id:
         head += bytes((int(msg_id) & 0xFF,))
+    if with_length:
+        head += bytes((len(payload) & 0xFF,))
     return head + payload + bytes((eof & 0xFF,))
 
 
 def decode_position_frame(frame, byte_order="big", with_id=True,
-                          sof=SOF_POS, eof=EOF_POS):
+                          sof=SOF_POS, eof=EOF_POS, with_length=True):
     """校验并解析位置帧 -> (msg_id, x_raw, y_raw, yaw_raw)。
 
     x_raw/y_raw/yaw_raw 是**已缩放后的整数**，除以 pos_scale/ang_scale 才是米/弧度。
     with_id=False 时 msg_id 返回 None。
     """
     prefix = _byte_order_prefix(byte_order)
-    expect = POS_FRAME_SIZE_WITH_ID if with_id else POS_FRAME_SIZE_NO_ID
+    expect = pos_frame_size(with_id=with_id, with_length=with_length)
     if frame is None or len(frame) != expect:
         raise ValueError("frame must be exactly %d bytes, got %r"
                          % (expect, len(frame) if frame is not None else None))
@@ -125,14 +139,42 @@ def decode_position_frame(frame, byte_order="big", with_id=True,
         raise ValueError("bad SOF 0x%02X" % frame[0])
     if frame[-1] != (eof & 0xFF):
         raise ValueError("bad EOF 0x%02X" % frame[-1])
+    pos = 1
     if with_id:
-        msg_id = frame[1]
-        payload = frame[2:-1]
+        msg_id = frame[pos]
+        pos += 1
     else:
         msg_id = None
-        payload = frame[1:-1]
+    if with_length:
+        data_len = frame[pos]
+        if data_len != POS_PAYLOAD_SIZE:
+            raise ValueError("bad LEN %d (expect %d)" % (data_len, POS_PAYLOAD_SIZE))
+        pos += 1
+    payload = frame[pos:-1]
     x, y, yaw = struct.unpack(prefix + "iii", payload)
     return msg_id, x, y, yaw
+
+
+# ---------------------------------------------------------------- 行为动作帧 (0x03+)
+def build_action_frame(msg_id, param1=0, param2=0, param3=0,
+                       byte_order="big", sof=SOF_POS, eof=EOF_POS):
+    """打包一帧电控动作帧：0x7E | ID(0x03..0x07) | 0x0C | p1 p2 p3 (int32×3) | 0x21。"""
+    prefix = _byte_order_prefix(byte_order)
+    payload = struct.pack(prefix + "iii", int(param1), int(param2), int(param3))
+    return bytes((sof & 0xFF, int(msg_id) & 0xFF, len(payload) & 0xFF)) + payload + bytes((eof & 0xFF,))
+
+
+def decode_action_frame(frame, byte_order="big", sof=SOF_POS, eof=EOF_POS):
+    """解析电控动作帧 -> (msg_id, param1, param2, param3)。"""
+    prefix = _byte_order_prefix(byte_order)
+    if frame is None or len(frame) != POS_FRAME_SIZE_WITH_ID_LEN:
+        raise ValueError("action frame must be 16 bytes")
+    if frame[0] != (sof & 0xFF) or frame[-1] != (eof & 0xFF):
+        raise ValueError("bad SOF/EOF")
+    if frame[2] != ACTION_PAYLOAD_SIZE:
+        raise ValueError("bad action LEN %d" % frame[2])
+    p1, p2, p3 = struct.unpack(prefix + "iii", frame[3:-1])
+    return frame[1], p1, p2, p3
 
 
 # ---------------------------------------------------------------- 速度帧

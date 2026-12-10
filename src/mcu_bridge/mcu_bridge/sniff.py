@@ -13,16 +13,15 @@
 import argparse
 import sys
 
-from mcu_bridge.frame import (MSG_ID_CURRENT, MSG_ID_TARGET, POS_FRAME_SIZE_NO_ID,
-                              POS_FRAME_SIZE_WITH_ID, SOF_POS,
-                              decode_position_frame)
+from mcu_bridge.frame import (MSG_ID_CURRENT, MSG_ID_TARGET, SOF_POS,
+                              decode_position_frame, pos_frame_size)
 
 _ID_NAME = {MSG_ID_CURRENT: 'current', MSG_ID_TARGET: 'target'}
 
 
-def frames_from_buffer(buf, with_id=True):
+def frames_from_buffer(buf, with_id=True, with_length=True):
     """从字节流里切出完整帧，返回 (frames, rest)。"""
-    size = POS_FRAME_SIZE_WITH_ID if with_id else POS_FRAME_SIZE_NO_ID
+    size = pos_frame_size(with_id=with_id, with_length=with_length)
     out = []
     while True:
         idx = buf.find(bytes((SOF_POS,)))
@@ -33,7 +32,8 @@ def frames_from_buffer(buf, with_id=True):
             return out, buf
         cand = buf[:size]
         try:
-            out.append(decode_position_frame(cand, with_id=with_id))
+            out.append(decode_position_frame(cand, with_id=with_id,
+                                             with_length=with_length))
             buf = buf[size:]
         except ValueError:
             buf = buf[1:]          # 帧头误判，跳过这个字节继续找
@@ -44,7 +44,8 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description='嗅探 0x7E/0x21 位置帧')
     ap.add_argument('--port', default='/dev/ttyUSB0')
     ap.add_argument('--baudrate', type=int, default=115200)
-    ap.add_argument('--no-id', action='store_true', help='帧里没有 ID 字节（14 字节）')
+    ap.add_argument('--no-id', action='store_true', help='帧里没有 ID 字节')
+    ap.add_argument('--no-length', action='store_true', help='帧里没有数据长度字节')
     ap.add_argument('--pos-scale', type=float, default=10000.0)
     ap.add_argument('--ang-scale', type=float, default=10000.0)
     args, _ = ap.parse_known_args(argv)
@@ -56,7 +57,8 @@ def main(argv=None):
     try:
         while True:
             buf += port.read(256)
-            frames, buf = frames_from_buffer(buf, with_id=not args.no_id)
+            frames, buf = frames_from_buffer(
+                buf, with_id=not args.no_id, with_length=not args.no_length)
             for msg_id, x, y, yaw in frames:
                 name = _ID_NAME.get(msg_id, str(msg_id))
                 print('%-7s x=%8.4f y=%8.4f yaw=%8.4f rad (%7.2f deg)'

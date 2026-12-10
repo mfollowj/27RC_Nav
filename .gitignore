@@ -36,6 +36,7 @@ Deps/**/build/
 # ---- 新运行日志与本地建图输出 ----------------------------------------------
 /logs/
 /Log/
+/sim_Log/
 /third_party/fast_livo/Log/
 robot/maps/backup_*/
 

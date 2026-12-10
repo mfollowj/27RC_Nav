@@ -5,7 +5,7 @@
 #    * 不启 controller_server / bt_navigator / behavior_server / velocity_smoother；
 #    * 全局代价地图只用 static_layer + inflation_layer（静态 2D 图）；
 #    * 不做 2D 激光/点云避障，先把“规划 -> 位置点 -> MCU”跑通；
-#    * 车是 0.8 m x 0.8 m 正方形，footprint 按半边长 0.40 m 写。
+#    * 车是 0.6 m x 0.6 m 正方形，footprint 按半边长 0.30 m 写。
 #  由 real_nav_planner_only.launch.py 读取；map_server 的 yaml_filename 由 launch 覆盖。
 # ============================================================================
 
@@ -40,8 +40,8 @@ global_costmap:
       publish_frequency: 1.0
       global_frame: "map"
       robot_base_frame: "base_link"
-      # 0.8 m 正方形：半边长 0.40 m
-      footprint: "[[0.40, 0.40], [0.40, -0.40], [-0.40, -0.40], [-0.40, 0.40]]"
+      # 0.6 m 正方形：半边长 0.30 m
+      footprint: "[[0.30, 0.30], [0.30, -0.30], [-0.30, -0.30], [-0.30, 0.30]]"
       resolution: 0.05
       track_unknown_space: true
       transform_tolerance: 0.5
@@ -52,5 +52,5 @@ global_costmap:
       inflation_layer:
         plugin: "nav2_costmap_2d::InflationLayer"
         cost_scaling_factor: 3.5
-        inflation_radius: 0.80
+        inflation_radius: 0.60
       always_send_full_costmap: True

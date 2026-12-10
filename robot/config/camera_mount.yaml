@@ -26,18 +26,16 @@ child_frame: "camera_color_optical_frame"
 # 可选模式：
 #   "rpy_xyz" : 用下面的 xyz_m + rpy_deg（parent -> child，直观便于手动微调）
 #   "rcl_pcl" : 直接用 FAST-LIVO2 格式的 Rcl + Pcl（p_cam = Rcl * p_lidar + Pcl）
-mode: "rpy_xyz"
+mode: "rcl_pcl"
 
-# --- 模式 1：rpy_xyz（相机光学系在 livox_frame 下的平移与欧拉角）---
-# 示例：相机装在雷达正前方 10cm、上方 0cm，镜头朝雷达 +X 方向。
-# 注意：相机光学系是 +X右、+Y下、+Z前；雷达系是 +X前、+Y左、+Z上。
-# 当镜头正朝雷达 +X（水平前视）时，optical -> lidar 的旋转约为 roll=-90°, pitch=0°, yaw=-90°。
-# （如果雷达本身是倒装 [180, 0, 0]，livox_frame 已经随雷达倒转，此时建议直接标定或切 parent_frame 为 base_link）
-xyz_m: [0.10, 0.0, 0.0]
-rpy_deg: [-90.0, 0.0, -90.0]
+# --- 模式 1：rpy_xyz（相机光学系在 livox_frame 下的平移与欧拉角，仅 mode="rpy_xyz" 生效）---
+xyz_m: [0.173318, -0.227283, 0.387592]
+rpy_deg: [-89.25, 0.67, -93.40]
 
-# --- 模式 2：rcl_pcl（FAST-LIVO2 标定格式：p_cam = Rcl * p_lidar + Pcl）---
-Rcl: [0.0, -1.0,  0.0,
-      0.0,  0.0, -1.0,
-      1.0,  0.0,  0.0]
-Pcl: [0.0, 0.0, -0.10]
+# --- 模式 2：rcl_pcl（2026-12-10 OpenCalib v2 6场景标定结果：p_cam = Rcl * p_lidar + Pcl）---
+# 数据集：livox_calib_1210_1927 (Mid-360 + RealSense D435, SAM=0.864547, NID=0.9305)
+# 相机原点在雷达系下位置：t_lidar_camera = [+0.173318, -0.227283, +0.387592] m
+Rcl: [ 0.012454, -0.999854,  0.011674,
+       0.059414, -0.010914, -0.998174,
+       0.998156,  0.013125,  0.059269 ]
+Pcl: [ -0.233933,  0.374106, -0.192988 ]

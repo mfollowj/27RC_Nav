@@ -1,0 +1,43 @@
+# ============================================================================
+#  相机安装外参 —— 唯一配置源（与 robot/config/lidar_mount.yaml 同风格）
+# ============================================================================
+#  TF 链：
+#    map -> odom -> base_link -> livox_frame -> camera_color_optical_frame
+#
+#  说明：
+#    * 雷达 <-> 底盘外参由 robot/config/lidar_mount.yaml（及电控标定）管理；
+#    * 本文件只管理「雷达(livox_frame) <-> 相机光学系(camera_color_optical_frame)」；
+#    * 改这一处，静态 TF 与 FAST-LIVO2 的 Rcl/Pcl 可同步生效，无需多处手改。
+#
+#  外参定义（标准 ROS static_transform_publisher / tf2 约定）：
+#    parent_frame: livox_frame
+#    child_frame:  camera_color_optical_frame
+#    T_parent_from_child（即相机光学系原点和坐标轴在 livox_frame 下的位姿）：
+#      p_lidar = R_lidar_from_cam * p_cam + t_lidar_from_cam
+#
+#  如果你手头是 FAST-LIVO2 / 标定工具直接输出的 Rcl, Pcl（满足 p_cam = Rcl * p_lidar + Pcl）：
+#    只需把 mode 改成 "rcl_pcl"，直接把 Rcl(9个数行主序) 和 Pcl(3个数) 粘贴到下面即可，
+#    脚本会自动求逆换算成 TF 所需的 parent->child！
+# ============================================================================
+
+parent_frame: "livox_frame"
+child_frame: "camera_color_optical_frame"
+
+# 可选模式：
+#   "rpy_xyz" : 用下面的 xyz_m + rpy_deg（parent -> child，直观便于手动微调）
+#   "rcl_pcl" : 直接用 FAST-LIVO2 格式的 Rcl + Pcl（p_cam = Rcl * p_lidar + Pcl）
+mode: "rpy_xyz"
+
+# --- 模式 1：rpy_xyz（相机光学系在 livox_frame 下的平移与欧拉角）---
+# 示例：相机装在雷达正前方 10cm、上方 0cm，镜头朝雷达 +X 方向。
+# 注意：相机光学系是 +X右、+Y下、+Z前；雷达系是 +X前、+Y左、+Z上。
+# 当镜头正朝雷达 +X（水平前视）时，optical -> lidar 的旋转约为 roll=-90°, pitch=0°, yaw=-90°。
+# （如果雷达本身是倒装 [180, 0, 0]，livox_frame 已经随雷达倒转，此时建议直接标定或切 parent_frame 为 base_link）
+xyz_m: [0.10, 0.0, 0.0]
+rpy_deg: [-90.0, 0.0, -90.0]
+
+# --- 模式 2：rcl_pcl（FAST-LIVO2 标定格式：p_cam = Rcl * p_lidar + Pcl）---
+Rcl: [0.0, -1.0,  0.0,
+      0.0,  0.0, -1.0,
+      1.0,  0.0,  0.0]
+Pcl: [0.0, 0.0, -0.10]

@@ -1,0 +1,76 @@
+# ============================================================================
+#  rc_tower_vision 统一参数文件（调试/实车一站式调参入口）
+# ============================================================================
+#  支持运行中实时动态调参（ros2 param set /rc_tower_vision <参数名> <值>）：
+#    confidence / require_corner / known_ground_z_m / fixed_stack_z_mode /
+#    temporal_fusion / motion_gate_enabled / publish_debug_image
+# ============================================================================
+
+rc_tower_vision:
+  ros__parameters:
+    # ---- 1. 算法包路径（直接复用 LH_shiJue，无需拷贝权重或重复维护算法代码）----
+    vision_pkg_root: "/home/rc_kfs/ITEM/LH_shiJue"
+    v6_config_path: ""                 # 留空默认读 <vision_pkg_root>/configs/d435i_4dpose.yaml
+    weights_path: ""                   # 留空默认读 <vision_pkg_root>/weights/best.pt
+
+    # ---- 2. 输入源模式（换相机/跑仿真/回放只改这里）----
+    #   "realsense"  : 节点直连 D435i（同时向外发 RGB 供 FAST-LIVO2 订阅，零硬件冲突）
+    #   "ros_topics" : 订阅外部 ROS 2 RGB + 对齐深度 + CameraInfo（适合换相机/仿真/bag）
+    #   "replay"     : 离线循环回放 .npz 目录到 ROS 2 话题和 RViz
+    input_mode: "realsense"
+    replay_dir: ""
+    replay_rate_hz: 2.0
+
+    # ---- 3. 坐标系与 TF（雷达 <-> 底盘由电控/lidar_mount 负责；本链只看 map->camera）----
+    target_frame: "map"                # 最终输出坐标系（调试无先验图时可临时改为 "odom"）
+    optical_frame: "camera_color_optical_frame"
+    tf_timeout_s: 0.05                 # 按图像时间戳查 TF 的超时
+    allow_latest_tf_fallback: true     # 时间戳略超前时允许回退最新 TF（调试期推荐 true）
+    fallback_to_imu: true              # 仅在未起雷达/无 TF 时回退 D435i IMU 局部水平系
+
+    # ---- 4. D435i 直连模式参数（仅 input_mode == "realsense" 生效）----
+    realsense_serial: ""
+    color_width: 848
+    color_height: 480
+    depth_width: 848
+    depth_height: 480
+    fps: 30
+    depth_preset: "Medium Density"
+    max_laser_power: true
+    enable_depth_filter: true
+    publish_raw_rgb: true              # 向外发布 RGB，供 FAST-LIVO2 直接订阅
+    publish_raw_depth: false           # 按需开启（开启会多占一次深度图像拷贝带宽）
+
+    # ---- 5. 相机话题名（realsense 模式作为发布名；ros_topics 模式作为订阅名）----
+    color_topic: "/camera/color/image_raw"
+    depth_topic: "/camera/aligned_depth_to_color/image_raw"
+    camera_info_topic: "/camera/color/camera_info"
+    depth_scale: 0.001                 # 16UC1 毫米深度 -> 米（32FC1 会自动按 1.0 处理）
+    sync_slop_s: 0.03
+
+    # ---- 6. 运动门控（支持 FAST-LIVO2 里程计速度与/或 D435i IMU）----
+    motion_gate_enabled: true
+    odom_topic: "/aft_mapped_to_init"
+    max_linear_vel_mps: 0.60           # 车速超过该值拦截 4D 精定（防止拖影）
+    max_angular_vel_dps: 45.0          # 转速超过该值拦截 4D 精定
+    max_lin_accel_mps2: 0.60           # D435i IMU 线加速度冲击门限（仅直连模式）
+    max_gyro_dps: 45.0                 # D435i IMU 角速度甩动门限（仅直连模式）
+
+    # ---- 7. 检测与 4D 几何核心调参 ----
+    confidence: 0.45
+    imgsz: 960
+    geom_half_res: true                # 几何分支降采到宽 640，兼顾精度与 25+ FPS
+    require_corner: false              # true = 严格只认双面 90° 棱角（单平面不标清晰）
+    fixed_stack_z_mode: true           # map 系下平地固定堆叠层高直定 Z（失败自动回退通用 Z）
+    known_ground_z_m: 0.0              # map 系地面高度（如先验图地面有偏移可微调此值）
+    enable_ground_prior: true          # false 时关闭地面高度先验（等价于 known_ground_z_m=None）
+    temporal_fusion: true              # 在 map 系下开启轻量多帧滑窗中值稳态滤波
+    temporal_window_size: 4
+
+    # ---- 8. 输出话题与可视化 ----
+    blocks_json_topic: "/vision/blocks_4d"
+    poses_topic: "/vision/block_poses"
+    markers_topic: "/vision/markers"
+    debug_image_topic: "/vision/debug_image"
+    publish_debug_image: true          # 调试期开启，比赛追求极致帧率可动态关掉
+    log_interval_s: 1.5

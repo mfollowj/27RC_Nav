@@ -1,0 +1,23 @@
+<?xml version="1.0"?>
+<?xml-model href="http://download.ros.org/schema/package_format3.xsd" schematypens="http://www.w3.org/2001/XMLSchema"?>
+<package format="3">
+  <name>rc_tower_vision</name>
+  <version>1.0.0</version>
+  <description>ROBOCON 2027 TowerPose V6.0 ROS 2 4D block pose perception node (outputs block type and map-frame 4D pose).</description>
+  <maintainer email="rc@scu.edu.cn">SCU27RC</maintainer>
+  <license>MIT</license>
+
+  <depend>rclpy</depend>
+  <depend>std_msgs</depend>
+  <depend>sensor_msgs</depend>
+  <depend>geometry_msgs</depend>
+  <depend>nav_msgs</depend>
+  <depend>visualization_msgs</depend>
+  <depend>tf2_ros</depend>
+  <depend>cv_bridge</depend>
+  <depend>message_filters</depend>
+
+  <export>
+    <build_type>ament_python</build_type>
+  </export>
+</package>

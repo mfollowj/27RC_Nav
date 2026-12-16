@@ -247,6 +247,7 @@ class TowerVisionNode(Node):
             'v6_config_path': '',
             'weights_path': '',
             'input_mode': 'realsense',
+            'rotate_180': True,
             'replay_dir': '',
             'replay_rate_hz': 2.0,
             'target_frame': 'map',
@@ -376,6 +377,15 @@ class TowerVisionNode(Node):
         """核心单帧入口：YOLO -> 运动门控 -> TF 查询 -> TowerPose V6.0 -> 发布 ROS 2 话题。"""
         stamp_s = _stamp_to_sec(stamp)
         imu_st = dict(imu_state or {})
+        if bool(self.get_parameter('rotate_180').value):
+            rgb_bgr = cv2.rotate(rgb_bgr, cv2.ROTATE_180)
+            depth_m = cv2.rotate(depth_m, cv2.ROTATE_180)
+            K = K.copy().astype(np.float64)
+            _h_r, _w_r = rgb_bgr.shape[:2]
+            K[0, 2] = (_w_r - 1.0) - K[0, 2]
+            K[1, 2] = (_h_r - 1.0) - K[1, 2]
+            if up_color is not None:
+                up_color = np.array([-float(up_color[0]), -float(up_color[1]), float(up_color[2])], dtype=np.float64)
 
         t0 = time.monotonic()
         with self._pipe_lock:

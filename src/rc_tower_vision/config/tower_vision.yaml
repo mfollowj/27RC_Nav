@@ -18,6 +18,7 @@ rc_tower_vision:
     #   "ros_topics" : 订阅外部 ROS 2 RGB + 对齐深度 + CameraInfo（适合换相机/仿真/bag）
     #   "replay"     : 离线循环回放 .npz 目录到 ROS 2 话题和 RViz
     input_mode: "realsense"
+    rotate_180: true                   # 相机物理倒装 180° 时开启（同步旋转 RGB/深度/内参/IMU）
     replay_dir: ""
     replay_rate_hz: 2.0
 

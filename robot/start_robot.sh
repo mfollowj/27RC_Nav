@@ -18,7 +18,7 @@ fi
 SCRIPT_PATH="$(readlink -f "${BASH_SOURCE[0]}")"
 ROOT="$(cd "$(dirname "${SCRIPT_PATH}")/.." && pwd)"
 MCU_DRY_RUN="${MCU_DRY_RUN:-0}"
-MCU_PORT="${MCU_PORT:-/dev/ttyUSB0}"
+MCU_PORT="${MCU_PORT:-/dev/serial/by-id/usb-1a86_USB_Single_Serial_5A98082114-if00}"
 RVIZ="${RVIZ:-0}"
 export RC_DOMAIN_ID="${DOMAIN:-${RC_DOMAIN_ID:-42}}"
 source "${ROOT}/env.sh"
@@ -114,7 +114,7 @@ wait_topic /livox/imu 20 || { echo '[error] /livox/imu 无数据。' >&2; exit 1
 MOUNT_INFO="$(python3 "${ROOT}/robot/launch/lidar_mount.py" 2>/dev/null | head -1)"
 echo "[2/4] FAST-LIVO2（config/livo_mid360.yaml）${MOUNT_INFO:+ | ${MOUNT_INFO}}"
 setsid ros2 launch "${ROOT}/robot/launch/real_mapping.launch.py" \
-    livox_driver:=false record_traj:=false map_accum:=false \
+    livox_driver:=false record_traj:=false map_accum:=false pcd_save:=false \
     rviz:="$( [ "${RVIZ}" = 1 ] && echo true || echo false )" \
     > /tmp/robot_lio.log 2>&1 &
 PIDS+=("$!")

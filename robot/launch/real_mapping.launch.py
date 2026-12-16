@@ -21,6 +21,7 @@ from launch.conditions import IfCondition
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
+from launch_ros.parameter_descriptions import ParameterValue
 
 # 雷达安装姿态的唯一来源（robot/config/lidar_mount.yaml），见该文件头部说明。
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -63,6 +64,8 @@ def generate_launch_description():
             description='建图阶段用 Fixed Frame = odom 的那份 RViz 配置'),
         DeclareLaunchArgument('pub_livox_tf', default_value='true',
                               description='发 base_link->livox_frame 静态 TF，让 RViz 能显示雷达原始点云'),
+        DeclareLaunchArgument('pcd_save', default_value='true',
+                              description='是否缓存全量点云并在退出时写 pcd；日常运行传 false 防止 OOM'),
         DeclareLaunchArgument('record_traj', default_value='true',
                               description='是否记录 odom 轨迹（转 2D 图时要用）'),
         DeclareLaunchArgument('lid_topic', default_value='/livox/lidar',
@@ -84,10 +87,11 @@ def generate_launch_description():
     livo_node = Node(
         package='fast_livo', executable='fastlivo_mapping', name='laserMapping',
         output='screen', condition=IfCondition(livo),
+        respawn=True, respawn_delay=2.0,
         parameters=[livo_config,
                     camera_config,
                     {'locate_in_prior_map': False},
-                    {'pcd_save': {'pcd_save_en': True}},
+                    {'pcd_save': {'pcd_save_en': ParameterValue(LaunchConfiguration('pcd_save'), value_type=bool)}},
                     {'pcd_save': {'interval': -1}},
                     {'common': {'lid_topic': lid_topic,
                                 'imu_topic': MOUNT['imu_topic']}},

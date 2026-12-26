@@ -49,6 +49,15 @@ void ImuProcess::Reset()
   cur_pcl_un_.reset(new PointCloudXYZI());
 }
 
+void ImuProcess::syncAfterJump(double start_timestamp, const sensor_msgs::msg::Imu::ConstSharedPtr &lastimu)
+{
+  last_prop_end_time = start_timestamp;
+  last_imu = lastimu;
+  angvel_last = Zero3d;
+  IMUpose.clear();
+  pcl_wait_proc.clear();
+}
+
 void ImuProcess::disable_imu()
 {
   cout << "IMU Disabled !!!!!" << endl;

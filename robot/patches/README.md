@@ -115,6 +115,22 @@ cp robot/patches/LIVMapper.h.orig third_party/fast_livo/include/LIVMapper.h
 [laserMapping]: 丢弃重复雷达帧（header stamp 与上一帧相同，累计 N 帧）
 ```
 
+### 8. 满血版 LIVO 与长时运行/跳帧稳定性修复（2026-12-26）
+
+为接入海康 MV-CS016-10UC + STM32 硬触发同步做准备，修复了以下源码问题：
+
+1. **`handleVIO()` 实时发布里程计与 TF**：在 `vio_manager->processFrame()` 完成后更新 `euler_cur` / `geoQuat` 并调用 `publish_odometry(pubOdomAftMapped)`（修复 `pcl_w_wait_pub` 判空顺序），底盘/Nav2 不必再等下一帧 LIO。
+2. **修复 `getImageFromMsg` 悬空指针（use-after-free）与 `img_buffer` 无界增长**：`cv_bridge::toCvShare` 改为 `cv_bridge::toCvCopy`（带异常处理，兼容 `bgr8`/`rgb8`/`mono8`），去掉 `img_cbk` 内多余整帧拷贝，仅在 `last_timestamp_img > 0` 时检查时间间隔，并限制 `img_buffer` 上限为 60 帧（防时钟失步时 70 MB/s OOM）。
+3. **补齐 IMU 跳变恢复与雷达回绕清理**：
+   - `imu_cbk` 检测到时间戳跳变（`> 0.2 s`）时，一并清空 `imu_buffer`、`lid_raw_data_buffer`、`lid_header_time_buffer`、`img_buffer`、`img_time_buffer`（及 `prop_imu_buffer`），重置 `LidarMeasures` 与 `lidar_pushed`、`last_timestamp_img`，并调用 `ImuProcess::syncAfterJump(timestamp, msg)` 以保留重力/偏置初始化并避免空预积分或大 `dt` 爆炸；
+   - 修复 `livox_pcl_cbk` / `standard_pcl_cbk` 回绕时只清 `lid_raw_data_buffer` 未清 `lid_header_time_buffer` 的队列错位 bug。
+4. **长时运行内存控制**：
+   - 新增 `VIOManager::mapSliding()`，在 `local_map.map_sliding_en=true` 且 `img_en=1` 时与 `VoxelMapManager::mapSliding()` 同步按物理立方体范围裁剪 `feat_map`；
+   - 修复 `publish_frame_world()` 在 `img_en=1` 且相机视场内无点（如贴墙进入 `blind`）时 `pcl_wait_pub` 不清空的泄漏；
+   - 修复 `publish_odometry()` 每帧重建 `tf2_ros::TransformBroadcaster` 的问题；
+   - 保留 `1c77bfc` 的 `publish_path()` 优化（无订阅者直接返回、`5 cm` 位移门限、`1200` 点滚动上限、静止 `1 Hz` 节流）及 `livox_pcl_cbk()` 逐帧日志降级为 `RCLCPP_DEBUG`。
+5. **`VIOManager::processFrame()` 空图保护**：在 `cv::resize` 前直接返回空图，并统一 resize 到目标 `(width, height)`。
+
 ## 配套组件
 
 - `src/relocalization`：从

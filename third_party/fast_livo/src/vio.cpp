@@ -177,6 +177,54 @@ void VIOManager::resetGrid()
   total_points = 0;
 }
 
+void VIOManager::mapSliding(const V3D &position, double half_map_m, double sliding_thresh)
+{
+  if (!has_last_slide_pos_)
+  {
+    last_slide_position_ = position;
+    has_last_slide_pos_ = true;
+    return;
+  }
+  if ((position - last_slide_position_).norm() < sliding_thresh) return;
+  last_slide_position_ = position;
+
+  const double voxel_size = 0.5;
+  const int64_t half_cells = std::max<int64_t>(1, static_cast<int64_t>(std::ceil(half_map_m / voxel_size)));
+  int64_t loc_xyz[3];
+  for (int j = 0; j < 3; j++)
+  {
+    double v = position[j] / voxel_size;
+    if (v < 0.0) v -= 1.0;
+    loc_xyz[j] = static_cast<int64_t>(v);
+  }
+  const int64_t x_min = loc_xyz[0] - half_cells, x_max = loc_xyz[0] + half_cells;
+  const int64_t y_min = loc_xyz[1] - half_cells, y_max = loc_xyz[1] + half_cells;
+  const int64_t z_min = loc_xyz[2] - half_cells, z_max = loc_xyz[2] + half_cells;
+
+  size_t deleted = 0;
+  for (auto it = feat_map.begin(); it != feat_map.end();)
+  {
+    const VOXEL_LOCATION &loc = it->first;
+    if (loc.x > x_max || loc.x < x_min || loc.y > y_max || loc.y < y_min || loc.z > z_max || loc.z < z_min)
+    {
+      delete it->second;
+      it = feat_map.erase(it);
+      ++deleted;
+    }
+    else
+    {
+      ++it;
+    }
+  }
+  if (deleted > 0)
+  {
+    if (visual_submap != nullptr) visual_submap->reset();
+    retrieve_voxel_points.clear();
+    sub_feat_map.clear();
+    printf("[ VIO ] mapSliding deleted %zu visual voxels (remaining %zu)\n", deleted, feat_map.size());
+  }
+}
+
 // void VIOManager::resetRvizDisplay()
 // {
   // sub_map_ray.clear();
@@ -1786,10 +1834,14 @@ void VIOManager::dumpDataForColmap()
 
 void VIOManager::processFrame(cv::Mat &img, vector<pointWithVar> &pg, const unordered_map<VOXEL_LOCATION, VoxelOctoTree *> &feat_map, double img_time)
 {
+  if (img.empty())
+  {
+    printf("[ VIO ] Empty Image!\n");
+    return;
+  }
   if (width != img.cols || height != img.rows)
   {
-    if (img.empty()) printf("[ VIO ] Empty Image!\n");
-    cv::resize(img, img, cv::Size(img.cols * image_resize_factor, img.rows * image_resize_factor), 0, 0, CV_INTER_LINEAR);
+    cv::resize(img, img, cv::Size(width, height), 0, 0, CV_INTER_LINEAR);
   }
   img_rgb = img.clone();
   img_cp = img.clone();

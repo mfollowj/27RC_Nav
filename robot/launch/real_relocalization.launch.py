@@ -17,7 +17,7 @@ import sys
 from launch import LaunchDescription
 from launch.actions import (DeclareLaunchArgument, ExecuteProcess,
                             IncludeLaunchDescription, LogInfo,
-                            SetEnvironmentVariable, TimerAction)
+                            OpaqueFunction, SetEnvironmentVariable, TimerAction)
 from launch.conditions import IfCondition
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration
@@ -34,24 +34,89 @@ REPO_ROOT = os.path.dirname(REAL_DIR)
 SCRIPTS = os.path.join(REAL_DIR, 'scripts')
 CONFIG = os.path.join(REAL_DIR, 'config')
 SHARED_LIVO_CONFIG = os.path.join(REPO_ROOT, 'config', 'livo_mid360.yaml')
+SHARED_HIK_CONFIG = os.path.join(REPO_ROOT, 'config', 'livo_mid360_hik.yaml')
 SHARED_CAMERA_CONFIG = os.path.join(REPO_ROOT, 'config', 'camera_pinhole.yaml')
+SHARED_HIK_CAMERA_CONFIG = os.path.join(REPO_ROOT, 'config', 'camera_pinhole_hik.yaml')
 LOG_DIR = os.path.join(REPO_ROOT, 'Log')
 LAUNCH = os.path.join(REAL_DIR, 'launch')
 RVIZ_CFG = os.path.join(REAL_DIR, 'rviz', 'real_reloc.rviz')
+
+
+def _parse_bool(raw, name):
+    v = str(raw).strip().lower()
+    if v in ('1', 'true', 'yes', 'on'):
+        return True
+    if v in ('0', 'false', 'no', 'off'):
+        return False
+    raise ValueError(f'无效的布尔参数 {name}={raw!r}（支持 true/false 或 1/0）')
+
+
+def _build_livo_actions(context):
+    img_en_int = 1 if _parse_bool(LaunchConfiguration('img_en').perform(context), 'img_en') else 0
+    img_topic = LaunchConfiguration('img_topic').perform(context).strip()
+    lid_topic = LaunchConfiguration('lid_topic').perform(context).strip()
+    map_config = LaunchConfiguration('map_config').perform(context).strip()
+    hik_config = LaunchConfiguration('hik_config').perform(context).strip() or SHARED_HIK_CONFIG
+    camera_config = LaunchConfiguration('camera_config').perform(context).strip()
+    if not camera_config:
+        camera_config = SHARED_HIK_CAMERA_CONFIG if img_en_int else SHARED_CAMERA_CONFIG
+    map_sliding_raw = LaunchConfiguration('map_sliding').perform(context).strip()
+    lio_delay = float(LaunchConfiguration('lio_delay').perform(context))
+
+    if not os.path.isfile(map_config):
+        raise FileNotFoundError(f'找不到 LIO 参数文件：{map_config}')
+    if not os.path.isfile(camera_config):
+        raise FileNotFoundError(f'找不到相机内参文件：{camera_config}')
+
+    params = [map_config]
+    if img_en_int:
+        if not os.path.isfile(hik_config):
+            raise FileNotFoundError(f'img_en=1 但找不到视觉叠加配置：{hik_config}')
+        params.append(hik_config)
+    params.append(camera_config)
+
+    common_override = {
+        'lid_topic': lid_topic,
+        'imu_topic': MOUNT['imu_topic'],
+        'img_en': img_en_int,
+    }
+    if img_topic:
+        common_override['img_topic'] = img_topic
+
+    params.extend([
+        {'locate_in_prior_map': False},
+        {'common': common_override},
+        {'extrin_calib': {'extrinsic_R': MOUNT['R'],
+                          'extrinsic_T': MOUNT['T']}},
+    ])
+    if map_sliding_raw != '':
+        params.append({'local_map': {'map_sliding_en': _parse_bool(map_sliding_raw, 'map_sliding')}})
+
+    mode_str = 'LIVO(LiDAR+IMU+Camera)' if img_en_int else 'ONLY_LIO(LiDAR+IMU)'
+    livo_node = Node(
+        package='fast_livo', executable='fastlivo_mapping', name='laserMapping',
+        output='screen',
+        parameters=params,
+    )
+    return [
+        LogInfo(msg=(
+            f'[fast_livo] mode={mode_str} | img_topic={img_topic or "<yaml>"} '
+            f'| camera={os.path.basename(camera_config)} '
+            f'| hik_overlay={os.path.basename(hik_config) if img_en_int else "off"} '
+            f'| map_sliding={map_sliding_raw or "<yaml>"}'
+        )),
+        TimerAction(period=lio_delay, actions=[livo_node]),
+    ]
 
 
 def generate_launch_description():
     livox_driver = LaunchConfiguration('livox_driver')
     rviz = LaunchConfiguration('rviz')
     nav2 = LaunchConfiguration('nav2')
-    lid_topic = LaunchConfiguration('lid_topic')
     map_path = LaunchConfiguration('map_path')
     map_frame = LaunchConfiguration('map_frame')
     nav2_map = LaunchConfiguration('map')
     nav2_params = LaunchConfiguration('params_file')
-    map_config = LaunchConfiguration('map_config')
-    camera_config = LaunchConfiguration('camera_config')
-    lio_delay = LaunchConfiguration('lio_delay')
     stable_count = LaunchConfiguration('stable_count')
     stable_trans = LaunchConfiguration('stable_trans')
     stable_rot = LaunchConfiguration('stable_rot')
@@ -77,7 +142,16 @@ def generate_launch_description():
                               description='喂给 FAST-LIVO2 / 重定位节点的雷达话题（CustomMsg 原始数据）'),
         DeclareLaunchArgument('map_config', default_value=SHARED_LIVO_CONFIG,
                               description='real/sim 共用参数（config/livo_mid360.yaml）'),
-        DeclareLaunchArgument('camera_config', default_value=SHARED_CAMERA_CONFIG),
+        DeclareLaunchArgument('img_en', default_value='false',
+                              description='是否启用海康视觉融合（true/1=满血 LIVO，false/0=纯 LIO）'),
+        DeclareLaunchArgument('img_topic', default_value='',
+                              description='视觉图像话题（留空使用 hik_config 中的 /hik_camera/image_raw）'),
+        DeclareLaunchArgument('hik_config', default_value=SHARED_HIK_CONFIG,
+                              description='img_en=1 时叠加的海康视觉配置（Rcl/Pcl/时偏/滑窗）'),
+        DeclareLaunchArgument('camera_config', default_value='',
+                              description='相机内参 YAML（留空按 img_en 自动选 camera_pinhole_hik.yaml / camera_pinhole.yaml）'),
+        DeclareLaunchArgument('map_sliding', default_value='',
+                              description='可选覆盖 local_map.map_sliding_en（true/false；留空沿用 YAML）'),
         DeclareLaunchArgument('lio_delay', default_value='3.0'),
         DeclareLaunchArgument('stable_count', default_value='1',
                               description='reloc_bridge：启动校准需要连续一致的帧数'),
@@ -98,17 +172,8 @@ def generate_launch_description():
         condition=IfCondition(livox_driver),
     )
 
-    # FAST-LIVO2：纯 LIO 模式（不做先验图重播种或运行期重建）
-    livo = Node(
-        package='fast_livo', executable='fastlivo_mapping', name='laserMapping',
-        output='screen',
-        parameters=[map_config, camera_config,
-                    {'locate_in_prior_map': False},
-                    {'common': {'lid_topic': lid_topic,
-                                'imu_topic': MOUNT['imu_topic']}},
-                    {'extrin_calib': {'extrinsic_R': MOUNT['R'],
-                                      'extrinsic_T': MOUNT['T']}}],
-    )
+    # FAST-LIVO2：启动一次性重定位后运行 LIO 或满血 LIVO（img_en=1）
+    livo_actions = OpaqueFunction(function=_build_livo_actions)
 
     imu_relay = ExecuteProcess(
         output='screen',
@@ -181,7 +246,7 @@ def generate_launch_description():
     ld.add_action(teaser)
     ld.add_action(bridge)
     ld.add_action(livox_tf)
-    ld.add_action(TimerAction(period=lio_delay, actions=[livo]))
+    ld.add_action(livo_actions)
     ld.add_action(rviz_node)
     ld.add_action(TimerAction(period=6.0, actions=[nav2_launch]))
     return ld

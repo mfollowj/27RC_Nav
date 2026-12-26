@@ -1,13 +1,16 @@
 #!/usr/bin/env bash
-# 雷达 + 抽稀 + FAST-LIVO2 + MCU 位置桥；不启动 Nav2 或全局重定位。
+# 雷达 + FAST-LIVO2（可选海康视觉融合）+ MCU 位置桥；不启动 Nav2 或全局重定位。
 # MCU_DRY_RUN=1 ./start_robot.sh：不开串口；RVIZ=1：打开 odom 系 RViz。
+# IMG_EN=1 ./start_robot.sh：启用满血版 LIVO（需先启动海康驱动与 STM32 硬触发同步）。
 # DOMAIN/RC_DOMAIN_ID 可换 ROS 域，MCU_PORT 可换串口；标定来自 config/。
 set -e
 set +u
 
 if [ "${1:-}" = --help ] || [ "${1:-}" = -h ]; then
     echo '用法：MCU_DRY_RUN=1 RVIZ=0 RC_DOMAIN_ID=42 ./start_robot.sh'
-    echo '可选：DOMAIN（兼容旧用法）、MCU_PORT（默认 /dev/ttyUSB0）'
+    echo '可选：DOMAIN（兼容旧用法）、MCU_PORT（默认固定 by-id 串口）'
+    echo '视觉：IMG_EN=0|1（默认 0）、IMG_TOPIC（默认 /hik_camera/image_raw）'
+    echo '      HIK_CONFIG、CAMERA_CONFIG、MAP_SLIDING=0|1'
     exit 0
 fi
 if [ "$#" -gt 0 ]; then
@@ -20,6 +23,11 @@ ROOT="$(cd "$(dirname "${SCRIPT_PATH}")/.." && pwd)"
 MCU_DRY_RUN="${MCU_DRY_RUN:-0}"
 MCU_PORT="${MCU_PORT:-/dev/serial/by-id/usb-1a86_USB_Single_Serial_5A98082114-if00}"
 RVIZ="${RVIZ:-0}"
+IMG_EN="${IMG_EN:-0}"
+IMG_TOPIC="${IMG_TOPIC:-/hik_camera/image_raw}"
+HIK_CONFIG="${HIK_CONFIG:-}"
+CAMERA_CONFIG="${CAMERA_CONFIG:-}"
+MAP_SLIDING="${MAP_SLIDING:-}"
 export RC_DOMAIN_ID="${DOMAIN:-${RC_DOMAIN_ID:-42}}"
 source "${ROOT}/env.sh"
 
@@ -108,14 +116,36 @@ if ! wait_topic /livox/lidar 40; then
     fi
 fi
 wait_topic /livox/imu 20 || { echo '[error] /livox/imu 无数据。' >&2; exit 1; }
+IMG_ENABLED=0
+case "${IMG_EN,,}" in
+    1|true|yes|on) IMG_ENABLED=1 ;;
+    0|false|no|off) IMG_ENABLED=0 ;;
+    *) echo "[error] 无效的 IMG_EN=${IMG_EN}（支持 0/1 或 true/false）。" >&2; exit 2 ;;
+esac
+if [ "${IMG_ENABLED}" = 1 ]; then
+    wait_topic "${IMG_TOPIC}" 30 || {
+        echo "[error] IMG_EN=1 但 ${IMG_TOPIC} 无数据，请先启动海康相机驱动并确认 STM32 硬触发同步。" >&2
+        exit 1
+    }
+fi
 
 # 安装姿态（robot/config/lidar_mount.yaml）：倒装时 launch 会起 imu_mount 补偿，
 # 这里先把当前角度打出来，方便和实车核对。
 MOUNT_INFO="$(python3 "${ROOT}/robot/launch/lidar_mount.py" 2>/dev/null | head -1)"
-echo "[2/4] FAST-LIVO2（config/livo_mid360.yaml）${MOUNT_INFO:+ | ${MOUNT_INFO}}"
+LIVO_ARGS=(
+    livox_driver:=false record_traj:=false map_accum:=false pcd_save:=false
+    img_en:="${IMG_ENABLED}"
+    rviz:="$( [ "${RVIZ}" = 1 ] && echo true || echo false )"
+)
+if [ "${IMG_ENABLED}" = 1 ]; then
+    LIVO_ARGS+=(img_topic:="${IMG_TOPIC}")
+fi
+[ -n "${HIK_CONFIG}" ] && LIVO_ARGS+=(hik_config:="${HIK_CONFIG}")
+[ -n "${CAMERA_CONFIG}" ] && LIVO_ARGS+=(camera_config:="${CAMERA_CONFIG}")
+[ -n "${MAP_SLIDING}" ] && LIVO_ARGS+=(map_sliding:="${MAP_SLIDING}")
+echo "[2/4] FAST-LIVO2（IMG_EN=${IMG_ENABLED}）${MOUNT_INFO:+ | ${MOUNT_INFO}}"
 setsid ros2 launch "${ROOT}/robot/launch/real_mapping.launch.py" \
-    livox_driver:=false record_traj:=false map_accum:=false pcd_save:=false \
-    rviz:="$( [ "${RVIZ}" = 1 ] && echo true || echo false )" \
+    "${LIVO_ARGS[@]}" \
     > /tmp/robot_lio.log 2>&1 &
 PIDS+=("$!")
 if ! wait_topic /aft_mapped_to_init 45; then

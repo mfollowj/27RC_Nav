@@ -439,7 +439,7 @@ void LIVMapper::handleVIO()
             << _state.pos_end.transpose() << " " << _state.vel_end.transpose() << " " << _state.bias_g.transpose() << " "
             << _state.bias_a.transpose() << " " << V3D(_state.inv_expo_time, 0, 0).transpose() << std::endl;
     
-  if (pcl_w_wait_pub->empty() || (pcl_w_wait_pub == nullptr)) 
+  if (pcl_w_wait_pub == nullptr || pcl_w_wait_pub->empty()) 
   {
     std::cout << "[ VIO ] No point!!!" << std::endl;
     return;
@@ -478,10 +478,12 @@ void LIVMapper::handleVIO()
   //   visual_sub_map->push_back(temp_map);
   // }
 
+  euler_cur = RotMtoEuler(_state.rot_end);
+  geoQuat = tf::createQuaternionMsgFromRollPitchYaw(euler_cur(0), euler_cur(1), euler_cur(2));
+  publish_odometry(pubOdomAftMapped);
   publish_frame_world(pubLaserCloudFullRes, vio_manager);
   publish_img_rgb(pubImage, vio_manager);
 
-  euler_cur = RotMtoEuler(_state.rot_end);
   fout_out << std::setw(20) << LidarMeasures.last_lio_update_time - _first_lidar_time << " " << euler_cur.transpose() * 57.3 << " "
             << _state.pos_end.transpose() << " " << _state.vel_end.transpose() << " " << _state.bias_g.transpose() << " "
             << _state.bias_a.transpose() << " " << V3D(_state.inv_expo_time, 0, 0).transpose() << " " << feats_undistort->points.size() << std::endl;
@@ -761,6 +763,14 @@ void LIVMapper::handleLIO()
   if(voxelmap_manager->config_setting_.map_sliding_en)
   {
     voxelmap_manager->mapSliding();//如果启用地图滑动功能，调用 mapSliding 方法进行地图滑动处理。
+    if (img_en && vio_manager != nullptr)
+    {
+      const double half_map_m =
+          voxelmap_manager->config_setting_.half_map_size *
+          voxelmap_manager->config_setting_.max_voxel_size_;
+      vio_manager->mapSliding(_state.pos_end, half_map_m,
+                              voxelmap_manager->config_setting_.sliding_thresh);
+    }
   }//若启用滑动地图机制，则执行滑动窗口剔除远处体素或维持局部地图大小。
 
 
@@ -1071,10 +1081,17 @@ void LIVMapper::standard_pcl_cbk(const sensor_msgs::msg::PointCloud2::ConstShare
     RCLCPP_ERROR(this->node->get_logger(),"lidar loop back, clear buffer");
     lid_raw_data_buffer.clear();
     lid_header_time_buffer.clear();
+    lidar_pushed = false;
+    LidarMeasures.lio_vio_flg = WAIT;
   }
   // ROS_INFO("get point cloud at time: %.6f", stamp2Sec(msg->header.stamp));
   PointCloudXYZI::Ptr ptr(new PointCloudXYZI());
   p_pre->process(msg, ptr);
+  if (!ptr || ptr->empty())
+  {
+    mtx_buffer.unlock();
+    return;
+  }
   lid_raw_data_buffer.push_back(ptr);
   lid_header_time_buffer.push_back(stamp2Sec(msg->header.stamp));
   last_timestamp_lidar = stamp2Sec(msg->header.stamp);
@@ -1129,6 +1146,8 @@ void LIVMapper::livox_pcl_cbk(const livox_ros_driver2::msg::CustomMsg::ConstShar
     RCLCPP_ERROR(this->node->get_logger(), "lidar loop back, clear buffer");
     lid_raw_data_buffer.clear();
     lid_header_time_buffer.clear();
+    lidar_pushed = false;
+    LidarMeasures.lio_vio_flg = WAIT;
   }
   RCLCPP_DEBUG(this->node->get_logger(), "get point cloud at time: %.6f", stamp2Sec(msg->header.stamp));
   PointCloudXYZI::Ptr ptr(new PointCloudXYZI());
@@ -1265,10 +1284,32 @@ void LIVMapper::imu_cbk(const sensor_msgs::msg::Imu::ConstSharedPtr &msg_in)
 
   if (last_timestamp_imu > 0.0 && timestamp > last_timestamp_imu + 0.2)
   {
-    RCLCPP_WARN(this->node->get_logger(), "imu time stamp Jumps %0.4lf seconds \n", timestamp - last_timestamp_imu);
-    last_timestamp_imu = timestamp;
+    RCLCPP_WARN(this->node->get_logger(),
+                "imu time stamp Jumps %0.4lf seconds -> reset sync buffers\n",
+                timestamp - last_timestamp_imu);
     imu_buffer.clear();
+    lid_raw_data_buffer.clear();
+    lid_header_time_buffer.clear();
+    img_buffer.clear();
+    img_time_buffer.clear();
+    lidar_pushed = false;
+    LidarMeasures.lio_vio_flg = WAIT;
+    LidarMeasures.measures.clear();
+    if (LidarMeasures.pcl_proc_cur) LidarMeasures.pcl_proc_cur->clear();
+    if (LidarMeasures.pcl_proc_next) LidarMeasures.pcl_proc_next->clear();
+    LidarMeasures.last_lio_update_time = -1.0;
+    last_timestamp_img = -1.0;
+    last_timestamp_imu = timestamp;
+    imu_buffer.push_back(msg);
+    if (p_imu != nullptr) p_imu->syncAfterJump(timestamp, msg);
     mtx_buffer.unlock();
+    if (imu_prop_enable)
+    {
+      mtx_buffer_imu_prop.lock();
+      prop_imu_buffer.clear();
+      new_imu = false;
+      mtx_buffer_imu_prop.unlock();
+    }
     sig_buffer.notify_all();
     return;
   }
@@ -1291,13 +1332,20 @@ void LIVMapper::imu_cbk(const sensor_msgs::msg::Imu::ConstSharedPtr &msg_in)
 
 cv::Mat LIVMapper::getImageFromMsg(const sensor_msgs::msg::Image::ConstSharedPtr &img_msg)
 {
-  cv::Mat img;
-  img = cv_bridge::toCvShare(img_msg, "bgr8")->image;
-  return img;
+  try
+  {
+    return cv_bridge::toCvCopy(img_msg, "bgr8")->image;
+  }
+  catch (const cv_bridge::Exception &e)
+  {
+    RCLCPP_ERROR_THROTTLE(this->node->get_logger(), *this->node->get_clock(), 2000,
+                          "cv_bridge conversion failed (encoding=%s): %s",
+                          img_msg->encoding.c_str(), e.what());
+    return cv::Mat();
+  }
 }
 
 // static int i = 0;
-//vio的用不上
 void LIVMapper::img_cbk(const sensor_msgs::msg::Image::ConstSharedPtr &msg_in)
 {
   if (!img_en) return;
@@ -1307,27 +1355,12 @@ void LIVMapper::img_cbk(const sensor_msgs::msg::Image::ConstSharedPtr &msg_in)
     return;
   }
   /*『GT』*/
-  sensor_msgs::msg::Image::SharedPtr msg(new sensor_msgs::msg::Image(*msg_in));
-  // if ((abs(stamp2Sec(msg->header.stamp) - last_timestamp_img) > 0.2 && last_timestamp_img > 0) || sync_jump_flag)
-  // {
-  //   RCLCPP_WARN(this->node->get_logger(), "img jumps %.3f\n", stamp2Sec(msg->header.stamp) - last_timestamp_img);
-  //   sync_jump_flag = true;
-  //   msg->header.stamp = rclcpp::Time().fromSec(last_timestamp_img + 0.1);
-  // }
-
-  // Hiliti2022 40Hz
-  // if (hilti_en)
-  // {
-  //   i++;
-  //   if (i % 4 != 0) return;
-  // }
-  // double msg_header_time =  stamp2Sec(msg->header.stamp);
-  double msg_header_time = stamp2Sec(msg->header.stamp) + img_time_offset;
-  if (abs(msg_header_time - last_timestamp_img) < 0.001) return;
+  double msg_header_time = stamp2Sec(msg_in->header.stamp) + img_time_offset;
+  if (last_timestamp_img > 0.0 && abs(msg_header_time - last_timestamp_img) < 0.001) return;
   // RCLCPP_INFO(this->node->get_logger(), "Get image, its header time: %.6f", msg_header_time);
   if (last_timestamp_lidar < 0) return;
 
-  if (msg_header_time < last_timestamp_img)
+  if (last_timestamp_img > 0.0 && msg_header_time < last_timestamp_img)
   {
     RCLCPP_ERROR(this->node->get_logger(), "image loop back. \n");
     return;
@@ -1337,7 +1370,7 @@ void LIVMapper::img_cbk(const sensor_msgs::msg::Image::ConstSharedPtr &msg_in)
 
   double img_time_correct = msg_header_time; // last_timestamp_lidar + 0.105;
 
-  if (img_time_correct - last_timestamp_img < 0.02)
+  if (last_timestamp_img > 0.0 && img_time_correct - last_timestamp_img < 0.02)
   {
     RCLCPP_WARN(this->node->get_logger(), "Image need Jumps: %.6f", img_time_correct);
     mtx_buffer.unlock();
@@ -1345,7 +1378,22 @@ void LIVMapper::img_cbk(const sensor_msgs::msg::Image::ConstSharedPtr &msg_in)
     return;
   }
 
-  cv::Mat img_cur = getImageFromMsg(msg);
+  cv::Mat img_cur = getImageFromMsg(msg_in);
+  if (img_cur.empty())
+  {
+    mtx_buffer.unlock();
+    return;
+  }
+
+  static constexpr size_t kMaxImgBuffer = 60;
+  if (img_buffer.size() >= kMaxImgBuffer)
+  {
+    img_buffer.pop_front();
+    img_time_buffer.pop_front();
+    RCLCPP_WARN_THROTTLE(this->node->get_logger(), *this->node->get_clock(), 2000,
+                         "img_buffer overflow (%zu), dropping oldest frame (check LiDAR/camera time sync)",
+                         kMaxImgBuffer);
+  }
   img_buffer.push_back(img_cur);
   img_time_buffer.push_back(img_time_correct);
 
@@ -1611,6 +1659,7 @@ void LIVMapper::publish_frame_world(const rclcpp::Publisher<sensor_msgs::msg::Po
 {
   if (pcl_w_wait_pub->empty()) return;
   PointCloudXYZRGB::Ptr laserCloudWorldRGB(new PointCloudXYZRGB());
+  bool flushed_wait_pub = false;
   if (img_en)
   {
     static int pub_num = 1;
@@ -1618,6 +1667,7 @@ void LIVMapper::publish_frame_world(const rclcpp::Publisher<sensor_msgs::msg::Po
     if(pub_num == pub_scan_num)
     {
       pub_num = 1;
+      flushed_wait_pub = true;
       size_t size = pcl_wait_pub->points.size();
       laserCloudWorldRGB->reserve(size);
       // double inv_expo = _state.inv_expo_time;
@@ -1715,7 +1765,7 @@ void LIVMapper::publish_frame_world(const rclcpp::Publisher<sensor_msgs::msg::Po
       }
     }
   }
-  if(laserCloudWorldRGB->size() > 0)  PointCloudXYZI().swap(*pcl_wait_pub); 
+  if (flushed_wait_pub) PointCloudXYZI().swap(*pcl_wait_pub); 
   PointCloudXYZI().swap(*pcl_w_wait_pub);
 }
 
@@ -1771,7 +1821,7 @@ void LIVMapper::publish_odometry(const rclcpp::Publisher<nav_msgs::msg::Odometry
   set_posestamp(odomAftMapped.pose.pose);
 
   static std::shared_ptr<tf2_ros::TransformBroadcaster> br;
-  br = std::make_shared<tf2_ros::TransformBroadcaster>(this->node);
+  if (!br) br = std::make_shared<tf2_ros::TransformBroadcaster>(this->node);
   tf2::Transform transform;
   tf2::Quaternion q;
   transform.setOrigin(tf2::Vector3(_state.pos_end(0), _state.pos_end(1), _state.pos_end(2)));

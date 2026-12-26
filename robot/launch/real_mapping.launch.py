@@ -16,12 +16,12 @@ import sys
 
 from launch import LaunchDescription
 from launch.actions import (DeclareLaunchArgument, ExecuteProcess,
-                            IncludeLaunchDescription, LogInfo, TimerAction)
+                            IncludeLaunchDescription, LogInfo,
+                            OpaqueFunction, TimerAction)
 from launch.conditions import IfCondition
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
-from launch_ros.parameter_descriptions import ParameterValue
 
 # 雷达安装姿态的唯一来源（robot/config/lidar_mount.yaml），见该文件头部说明。
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -34,23 +34,102 @@ REPO_ROOT = os.path.dirname(REAL_TEST_DIR)
 SCRIPTS = os.path.join(REAL_TEST_DIR, 'scripts')
 CONFIG = os.path.join(REAL_TEST_DIR, 'config')
 SHARED_LIVO_CONFIG = os.path.join(REPO_ROOT, 'config', 'livo_mid360.yaml')
+SHARED_HIK_CONFIG = os.path.join(REPO_ROOT, 'config', 'livo_mid360_hik.yaml')
 SHARED_CAMERA_CONFIG = os.path.join(REPO_ROOT, 'config', 'camera_pinhole.yaml')
+SHARED_HIK_CAMERA_CONFIG = os.path.join(REPO_ROOT, 'config', 'camera_pinhole_hik.yaml')
 LOG_DIR = os.path.join(REPO_ROOT, 'Log')
 LAUNCH = os.path.join(REAL_TEST_DIR, 'launch')
 RVIZ_CFG = os.path.join(REAL_TEST_DIR, 'rviz', 'real_nav.rviz')
 LIO_PCD_DIR = os.path.join(REPO_ROOT, 'third_party', 'fast_livo', 'Log', 'PCD')
 
 
+def _parse_bool(raw, name):
+    v = str(raw).strip().lower()
+    if v in ('1', 'true', 'yes', 'on'):
+        return True
+    if v in ('0', 'false', 'no', 'off'):
+        return False
+    raise ValueError(f'无效的布尔参数 {name}={raw!r}（支持 true/false 或 1/0）')
+
+
+def _build_livo_actions(context):
+    livo_enabled = _parse_bool(LaunchConfiguration('livo').perform(context), 'livo')
+    if not livo_enabled:
+        return []
+
+    img_en_int = 1 if _parse_bool(LaunchConfiguration('img_en').perform(context), 'img_en') else 0
+    img_topic = LaunchConfiguration('img_topic').perform(context).strip()
+    lid_topic = LaunchConfiguration('lid_topic').perform(context).strip()
+    livo_config = LaunchConfiguration('livo_config').perform(context).strip()
+    hik_config = LaunchConfiguration('hik_config').perform(context).strip() or SHARED_HIK_CONFIG
+    camera_config = LaunchConfiguration('camera_config').perform(context).strip()
+    if not camera_config:
+        camera_config = SHARED_HIK_CAMERA_CONFIG if img_en_int else SHARED_CAMERA_CONFIG
+    pcd_save_en = _parse_bool(LaunchConfiguration('pcd_save').perform(context), 'pcd_save')
+    map_sliding_raw = LaunchConfiguration('map_sliding').perform(context).strip()
+    lio_delay = float(LaunchConfiguration('lio_delay').perform(context))
+
+    if not os.path.isfile(livo_config):
+        raise FileNotFoundError(f'找不到 LIO 参数文件：{livo_config}')
+    if not os.path.isfile(camera_config):
+        raise FileNotFoundError(f'找不到相机内参文件：{camera_config}')
+
+    params = [livo_config]
+    if img_en_int:
+        if not os.path.isfile(hik_config):
+            raise FileNotFoundError(f'img_en=1 但找不到视觉叠加配置：{hik_config}')
+        params.append(hik_config)
+    params.append(camera_config)
+
+    common_override = {
+        'lid_topic': lid_topic,
+        'imu_topic': MOUNT['imu_topic'],
+        'img_en': img_en_int,
+    }
+    if img_topic:
+        common_override['img_topic'] = img_topic
+
+    params.extend([
+        {'locate_in_prior_map': False},
+        {'pcd_save': {'pcd_save_en': pcd_save_en, 'interval': -1}},
+        {'common': common_override},
+        {'extrin_calib': {'extrinsic_R': MOUNT['R'],
+                          'extrinsic_T': MOUNT['T']}},
+    ])
+    if map_sliding_raw != '':
+        params.append({'local_map': {'map_sliding_en': _parse_bool(map_sliding_raw, 'map_sliding')}})
+
+    mode_str = 'LIVO(LiDAR+IMU+Camera)' if img_en_int else 'ONLY_LIO(LiDAR+IMU)'
+    actions = [
+        LogInfo(msg=(
+            f'[fast_livo] mode={mode_str} | img_topic={img_topic or "<yaml>"} '
+            f'| camera={os.path.basename(camera_config)} '
+            f'| hik_overlay={os.path.basename(hik_config) if img_en_int else "off"} '
+            f'| pcd_save={pcd_save_en} '
+            f'| map_sliding={map_sliding_raw or "<yaml>"}'
+        )),
+    ]
+    if img_en_int and pcd_save_en:
+        actions.append(LogInfo(msg=(
+            '[warn] img_en=1 且 pcd_save=true：保存的 all_raw_points.pcd 只包含相机视场内的 RGB 点云；'
+            '建全场 360° 先验图/代价地图请使用默认 img_en:=0。'
+        )))
+
+    livo_node = Node(
+        package='fast_livo', executable='fastlivo_mapping', name='laserMapping',
+        output='screen',
+        respawn=True, respawn_delay=2.0,
+        parameters=params,
+    )
+    actions.append(TimerAction(period=lio_delay, actions=[livo_node]))
+    return actions
+
+
 def generate_launch_description():
     livox_driver = LaunchConfiguration('livox_driver')
-    livo = LaunchConfiguration('livo')
     rviz = LaunchConfiguration('rviz')
     record_traj = LaunchConfiguration('record_traj')
-    lid_topic = LaunchConfiguration('lid_topic')
-    livo_config = LaunchConfiguration('livo_config')
-    camera_config = LaunchConfiguration('camera_config')
     traj_out = LaunchConfiguration('traj_out')
-    lio_delay = LaunchConfiguration('lio_delay')
     rviz_config = LaunchConfiguration('rviz_config')
     pub_livox_tf = LaunchConfiguration('pub_livox_tf')
 
@@ -72,7 +151,16 @@ def generate_launch_description():
                               description='喂给 FAST-LIVO2 的雷达话题（CustomMsg 原始数据）'),
         DeclareLaunchArgument('livo_config', default_value=SHARED_LIVO_CONFIG,
                               description='real/sim 共用参数（config/livo_mid360.yaml）'),
-        DeclareLaunchArgument('camera_config', default_value=SHARED_CAMERA_CONFIG),
+        DeclareLaunchArgument('img_en', default_value='false',
+                              description='是否启用海康视觉融合（true/1=满血 LIVO，false/0=纯 LIO）'),
+        DeclareLaunchArgument('img_topic', default_value='',
+                              description='视觉图像话题（留空使用 hik_config 中的 /hik_camera/image_raw）'),
+        DeclareLaunchArgument('hik_config', default_value=SHARED_HIK_CONFIG,
+                              description='img_en=1 时叠加的海康视觉配置（Rcl/Pcl/时偏/滑窗）'),
+        DeclareLaunchArgument('camera_config', default_value='',
+                              description='相机内参 YAML（留空按 img_en 自动选 camera_pinhole_hik.yaml / camera_pinhole.yaml）'),
+        DeclareLaunchArgument('map_sliding', default_value='',
+                              description='可选覆盖 local_map.map_sliding_en（true/false；留空沿用 YAML）'),
         DeclareLaunchArgument('traj_out', default_value=os.path.join(LOG_DIR, 'prior_traj.txt')),
         DeclareLaunchArgument('lio_delay', default_value='3.0',
                               description='等驱动/话题就绪后再启动 LIO 的秒数'),
@@ -84,20 +172,7 @@ def generate_launch_description():
         condition=IfCondition(livox_driver),
     )
 
-    livo_node = Node(
-        package='fast_livo', executable='fastlivo_mapping', name='laserMapping',
-        output='screen', condition=IfCondition(livo),
-        respawn=True, respawn_delay=2.0,
-        parameters=[livo_config,
-                    camera_config,
-                    {'locate_in_prior_map': False},
-                    {'pcd_save': {'pcd_save_en': ParameterValue(LaunchConfiguration('pcd_save'), value_type=bool)}},
-                    {'pcd_save': {'interval': -1}},
-                    {'common': {'lid_topic': lid_topic,
-                                'imu_topic': MOUNT['imu_topic']}},
-                    {'extrin_calib': {'extrinsic_R': MOUNT['R'],
-                                      'extrinsic_T': MOUNT['T']}}],
-    )
+    livo_actions = OpaqueFunction(function=_build_livo_actions)
 
     imu_relay = ExecuteProcess(
         output='screen',
@@ -144,7 +219,7 @@ def generate_launch_description():
     if not MOUNT['identity']:
         ld.add_action(imu_relay)
     ld.add_action(mkdir_pcd)
-    ld.add_action(TimerAction(period=lio_delay, actions=[livo_node]))
+    ld.add_action(livo_actions)
     ld.add_action(TimerAction(period=2.0, actions=[traj]))
     ld.add_action(livox_tf)
     ld.add_action(rviz_node)

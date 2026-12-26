@@ -1,0 +1,64 @@
+# ============================================================================
+#  FAST-LIVO2 满血版（LiDAR + IMU + MV-CS016-10UC）真机视觉叠加配置
+# ============================================================================
+#  设计原则：
+#    * 不修改真机与仿真共用的 config/livo_mid360.yaml（默认仍为 img_en: 0，仿真不受影响）；
+#    * 不覆盖 D435i 的 robot/config/camera_mount.yaml（留给 rc_tower_vision 物块识别）；
+#    * 仅在真机 launch 传 img_en:=1 / img_en:=true（或 start_robot.sh 传 IMG_EN=1）时叠加本文件。
+#
+#  上车前必检清单（STM32 硬件同步 + 标定）：
+#    1. 雷达 Mid-360、IMU 与海康相机必须处于同一时钟域（STM32 PPS+GPRMC 或主机 PTP），
+#       同时关闭小电脑 NTP 时间阶跃（chrony/timedatectl 禁止 step）；
+#    2. STM32 触发频率建议设为 10~15 Hz（源码 img_cbk 硬限制 <= 50 Hz，且与 Mid-360 15 Hz 匹配）；
+#    3. 海康驱动建议固定曝光（或限制最大曝光 <= 5~8 ms），输出 bgr8 / rgb8 / mono8 Image；
+#    4. 填好下方 Rcl / Pcl（原始 livox_frame -> MV-CS016-10UC 光学系，满足 p_cam = Rcl * p_lidar + Pcl）。
+#       若 lidar_mount.yaml 为倒装 [180, 0, 0]，无需手动换算——vio.cpp 会自动执行 Rci = Rcl * extR^T；
+#    5. 注意：img_en=1 时 FAST-LIVO2 的 pcd_save 只保存相机视场内的 RGB 点云，
+#       建全场 360° 先验点云/2D 代价地图请仍用无视觉 ./real_map.sh。
+# ============================================================================
+
+/**:
+  ros__parameters:
+    common:
+      # 海康驱动发布的图像话题名（也可通过 launch 参数 img_topic:=... 临时覆盖）
+      img_topic: "/hik_camera/image_raw"
+      img_en: 1
+
+    extrin_calib:
+      # TODO（标定后替换）：原始 Mid-360 (livox_frame) -> 海康 MV-CS016-10UC 光学系
+      # 约定：p_cam = Rcl * p_lidar + Pcl（Rcl 行主序 3x3，Pcl 单位米）
+      # 以下默认值为常见"前视水平安装"初值（仅供占位，标定后必须覆盖）：
+      Rcl: [0.0, -1.0,  0.0,
+            0.0,  0.0, -1.0,
+            1.0,  0.0,  0.0]
+      Pcl: [0.0, 0.0, 0.0]
+
+    time_offset:
+      # TODO（联调后微调）：STM32 硬触发对齐后 img_time_offset 理论上接近 0.0
+      img_time_offset: 0.0
+      # 若 STM32 时间戳打在曝光起点，填固定曝光时间的一半（例：5ms 曝光 -> 0.0025）
+      # 若打在曝光中点，保持 0.0
+      exposure_time_init: 0.0
+
+    vio:
+      max_iterations: 5
+      outlier_threshold: 1000
+      img_point_cov: 100
+      patch_size: 8
+      patch_pyrimid_level: 4
+      grid_size: 5                  # <=10 时按 grid_n_height 自动计算网格（720x540 -> 23x17）
+      grid_n_height: 17
+      normal_en: true
+      raycast_en: false
+      inverse_composition_en: false
+      # 固定曝光时可按需改为 false，避免暗场/贴墙时逆曝光参数乱飘
+      exposure_estimate_en: true
+      inv_expo_cov: 0.1
+
+    local_map:
+      # 长时运行保护：同时裁剪 LiDAR 体素图 (voxel_map_) 与 VIO 视觉特征图 (feat_map)
+      # 当前 lio.voxel_size=0.2 m，half_map_size=100 对应以车体为中心的 ±20 m 立方体，
+      # 完整覆盖 12 m × 12 m 比赛场地，同时防止长时间调试内存无限增长。
+      map_sliding_en: true
+      half_map_size: 100
+      sliding_thresh: 8.0

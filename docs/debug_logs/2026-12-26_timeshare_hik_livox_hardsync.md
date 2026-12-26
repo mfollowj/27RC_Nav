@@ -132,7 +132,7 @@ struct LivoxTimeShare {
   - `systemctl is-active scu27rc-nav scu27rc-vision` → 均为 `active`；
   - `/mcu_bridge/status` → `cur=(0.01, -0.00, -0°) | src=imu_prop` 正常。
 - **USB 外设排查（`lsusb`）**：
-  - 当前仅挂载 RTL8153 网卡、Genesys USB Hub 与 Intel 蓝牙；**海康 USB 工业相机与 STM32 GPS Sync 同步板尚未物理接入 BR**。
+  - 初次部署时仅挂载 RTL8153 网卡、Genesys USB Hub 与 Intel 蓝牙；随后完成海康相机与同步板接入，实测结果见第 6 节。
 
 ---
 
@@ -189,3 +189,35 @@ while rclpy.ok() and cnt[0] < 15:
 n.destroy_node(); rclpy.shutdown()
 '
 ```
+
+---
+
+## 6. BR 海康实机接入联调：udev 权限、SDK 固件枚举 Bug 定位修复与硬触发实测
+
+海康 `MV-CS016-10UC`（S/N `DB3093243`，固件 `V4.5.3 251219 1723896`）与 STM32 同步板接入 BR 后，按非侵入短时联调流程完成了以下排查、修复与实测（全程保持 `scu27rc-nav` 与 `scu27rc-vision` 运行正常，未改动任何标定文件）：
+
+### 6.1 排查与修复的两处根因
+
+1. **USB 设备节点无写权限（udev 缺失）**：
+   - `lsusb` 已识别 `Bus 003 Device 004: ID 2bdf:0001 Hikrobot MV-CS016-10UC`，但 `/dev/bus/usb/003/004` 权限为 `root:root 0664`，导致非 root 进程 `MV_CC_EnumDevices` 报失败。
+   - **修复**：在 BR 写入 `/etc/udev/rules.d/80-hikrobot-usb.rules`（`SUBSYSTEM=="usb", ATTR{idVendor}=="2bdf", MODE="0666", GROUP="plugdev"`）并重载触发 udev，设备权限立即变为 `crw-rw-rw- root plugdev`，普通用户 `ubuntu` 可读写。
+2. **驱动内置 MVS SDK v3.2.1.0 与新固件 `V4.5.3` 枚举协议不兼容（`nDeviceNum=0`）**：
+   - 权限修复后，连同 `sudo` 执行 `MV_CC_EnumDevices(MV_USB_DEVICE)` 仍返回 `MV_OK` 且 `nDeviceNum=0`（排查历史日志发现接相机前早期测试也出现同一死循环）。
+   - 通过 `LIBUSB_DEBUG=4` 与 USB URB 控制包抓包定位根因：`hik_camera_ros2_driver` 内置的 MVS SDK `v3.2.1.0`（`libMvUsb3vTL.so`）在枚举阶段先读 `bConfigurationValue=1`，随后错误地以 **1-based 索引**发送 `GET_DESCRIPTOR(CONFIGURATION, index=1)`（`setup = 80 06 01 02 00 00 00 01`）；而 `MV-CS016-10UC` 仅有一个配置（`bNumConfigurations=1`，合法索引仅 `0x00`），新固件 `V4.5.3` 严格遵循 USB 规范对该请求回 STALL（`status=-32 / EPIPE`），导致 SDK 丢弃该设备。
+   - **修复**：在 BR `hik_camera_ros2_driver` 中新增 `src/hik_u3v_compat.{h,c}`（编为 `libhik_u3v_compat.so` 并显式链接至 `hik_camera_ros2_driver_node` 与组件库），仅在 `MV_CC_EnumDevices()` 执行窗口内（原子计数门控）将 `USBDEVFS_SUBMITURB` 控制包中的 `80 06 01 02 00 00` 修正为 `80 06 00 02 00 00`。同时在 `hik_camera_node.cpp` 补充十六进制错误码日志，并在 `hik_camera_trigger_launch.py` 补齐 `trigger_mode` / `timeshare_enable` 覆写参数；若后续升级到 MVS SDK v4.x，该兼容层自动成为无操作。
+
+### 6.2 三项实机短时实测结果（零 `LD_PRELOAD`，即插即用）
+
+| 测试项 | 启动参数 | 实测帧数 / 帧率 | 分辨率 / 格式 | 关键结论 |
+| --- | --- | --- | --- | --- |
+| **测试 A（自由采图 + timeshare）** | `trigger_mode:=false timeshare_enable:=true timeshare_mode:=direct`（4 s） | **98 帧 / 24.20 Hz** | `1440x1080` / `rgb8` | 正常出图并锁定 `/tmp/timeshare`（帧率受当前 USB 2.0 480M 带宽限制，单帧传输 ~41.5 ms）。 |
+| **测试 B（硬触发 `Line0`）** | `hik_camera_trigger_launch.py`（默认 `Line0` + 10 Hz `snap`，5 s / 4 s 两次复测） | **50 帧 / 10.07 Hz**；即插即用复测 **41 帧 / 10.05 Hz** | `1440x1080` / `rgb8` | **确认 STM32 10 Hz 硬触发脉冲已接通 `Line0`**；`/hik_camera/image_raw` 全部精确锁定整 0.1 s 刻度（`dt = 100.00 ms` 零跳变）。 |
+| **测试 C（硬触发 `Line2`）** | `hik_camera_trigger_launch.py trigger_source:=Line2`（5 s） | **0 帧** | — | 验证触发线在 `Line0` 不在 `Line2`；同时验证无脉冲等待保护生效（5 s 限流 `Waiting for external trigger pulse ... nRet=0x80000007`，不崩溃、正常 SIGINT 退出）。 |
+| **向后兼容复测** | 原版 `hik_camera_launch.py`（3 s） | 正常出图 | `camera/image` | 自由采图、`exposure_time=2500 us`、`timeshare disabled` 行为 100% 保持不变。 |
+
+### 6.3 联调后遗留的 2 项硬件待处理项
+
+1. **Mid-360 尚未锁上 STM32 GPS Sync（`/tmp/timeshare` 仍为 `time_type=0`）**：
+   - 当前 STM32 → 海康 `Line0` 的 10 Hz 脉冲已正常触发，但 `/tmp/timeshare` 复查仍报告 `time_type=0`（NoSync，刷新率 15.00 Hz 正常）。需检查 STM32 输出给 Mid-360 的 **PPS + GPRMC（9600 bps）同步线引脚/电平/串口波特率**，直至 `/tmp/timeshare` 显示 `time_type=2`（GPS Sync）。
+2. **海康相机当前协商在 USB 2.0（480M）**：
+   - `lsusb -t` 显示相机挂在 `Bus 003 Port 8 (480M, bcdUSB 2.10)`，导致单帧 1440×1080 BayerRG8 传输耗时 ~41 ms（自由采图上限 24.2 Hz）。建议改插 BR 原生 **USB 3.0 蓝色接口（Bus 004 / Bus 002，5000M）** 并确认线缆为 USB 3.0 数据线，将单帧传输延迟压至 ~5–8 ms，为 `snap` 整刻度对齐留足时间裕量。

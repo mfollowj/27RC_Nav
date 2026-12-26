@@ -118,3 +118,26 @@ Livox Mid-360 (15 Hz LiDAR + 200 Hz IMU)
   - **资源占用**：`fastlivo_mapping` ~93.3% CPU / 205 MB RSS、`mcu_bridge_node` ~14.2% CPU / 60 MB RSS、`livox_ros_driver2` ~8.0% CPU / 36 MB RSS；
   - **配置复核**：TR 本地 `robot/config/lidar_mount.yaml` 仍为 `mount_rpy_deg: [0.0, 0.0, 0.0]`。
 
+---
+
+## 7. BR 白雷神实机部署与实测验收
+
+- **目标机**：BR 白雷神（`/home/ubuntu/SCU27RC_Nav`，`ROS_DOMAIN_ID=43`，systemd 服务 `scu27rc-nav.service` + `scu27rc-vision.service`）。
+- **本机配置保护与备份**：
+  - 同步前将 `robot/config/lidar_mount.yaml`、`robot/config/mid360_config.json`、`robot/config/camera_mount.yaml`、`config/camera_pinhole.yaml`、`config/livo_mid360.yaml`、`robot/start_robot.sh`、`src/mcu_bridge/config/mcu_bridge.yaml` 完整备份至 `/tmp/br_cfg_backup_20261226/`；
+  - 增量同步 `third_party/fast_livo/`（`IMU_Processing.{h,cpp}`、`LIVMapper.{h,cpp}`、`vio.{h,cpp}`）、`src/mcu_bridge/`（代码、配置与单测）、`config/*hik*.yaml`、`robot/launch/real_{mapping,relocalization}.launch.py`、`robot/start_robot.sh`（与 BR 原 `MCU_PORT` 一致）与 `robot/patches/README.md`；
+  - 仅在 BR 本地 `config/livo_mid360.yaml` 上将 `uav.imu_rate_odom` 改为 `true`，完整保留 BR 的 `2026-12-17` D435i `Rcl/Pcl` 外参；严格保留未改动 `robot/config/lidar_mount.yaml`（`[0.0, 0.0, 0.0]`）、`robot/config/mid360_config.json`（`192.168.1.101`）、`robot/config/camera_mount.yaml` 与 `config/camera_pinhole.yaml`（与备份 `diff` 全空）。
+- **停服编译与单测**：
+  - 停止 `scu27rc-vision` 与 `scu27rc-nav` 并确认全部相关进程退出后编译：
+    - `JOBS=2 ./third_party/build_deps.sh fast_livo`：`Finished <<< fast_livo [51.2s]`；
+    - `colcon build --executor sequential --base-paths src --build-base build --install-base install --packages-select mcu_bridge`：`Finished <<< mcu_bridge [0.67s]`；
+  - BR 本机单测：`test_frame.py`（9/9）与 `test_pose_coordination.py`（4/4）均 `ALL PASS`。
+- **重启服务与实机验收结果（`ROS_DOMAIN_ID=43`）**：
+  - **服务状态**：`scu27rc-nav` = `active`，`scu27rc-vision` = `active`；
+  - **`/LIVO2/imu_propagate`**：`frame_id='odom'`、`child_frame_id='base_link'`，4 s 实测 **159.6 Hz**（639 帧，视觉节点并发运行下仍 >3 倍于 50 Hz 发送频率），静止位姿 `(0.0010, -0.0010, 0.0016)`、`q.w=0.9998`、`yaw=-0.12°`；
+  - **`/aft_mapped_to_init`**：`frame_id='odom'`、`child_frame_id='base_link'`，4 s 实测 **15.0 Hz**（60 帧），静止位姿 `(0.0004, -0.0002, 0.0014)`、`q.w=0.9998`、`yaw=-0.04°`（重力对齐 `Gravity: 0.0576 -0.4210 -9.8008`，无幽灵 yaw）；
+  - **`/mcu_bridge/status`**：连续 4 秒稳定输出 `src=imu_prop`、`cur=(0.00, 0.00, -0°)`、`wire cur=(0.00, -0.00, -0.1°)`、`write_errors=0`（现场未接 MCU USB 串口，`port_open=False` 属预期）；
+  - **进程资源**：`fastlivo_mapping` ~195% CPU / 216 MB RSS、`tower_vision_node` ~35.7% CPU / 977 MB RSS、`mcu_bridge_node` ~23.5% CPU / 63 MB RSS、`livox_ros_driver2` ~14.3% CPU / 36 MB RSS；
+  - **配置复核**：`lidar_mount.yaml`（`[0.0, 0.0, 0.0]`）、`mid360_config.json`（`192.168.1.101`）与 `config/livo_mid360.yaml` `2026-12-17` 外参均完好无损。
+
+

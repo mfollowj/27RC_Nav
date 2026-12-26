@@ -1070,6 +1070,7 @@ void LIVMapper::standard_pcl_cbk(const sensor_msgs::msg::PointCloud2::ConstShare
   {
     RCLCPP_ERROR(this->node->get_logger(),"lidar loop back, clear buffer");
     lid_raw_data_buffer.clear();
+    lid_header_time_buffer.clear();
   }
   // ROS_INFO("get point cloud at time: %.6f", stamp2Sec(msg->header.stamp));
   PointCloudXYZI::Ptr ptr(new PointCloudXYZI());
@@ -1122,13 +1123,14 @@ void LIVMapper::livox_pcl_cbk(const livox_ros_driver2::msg::CustomMsg::ConstShar
     return;
   }
 
-  RCLCPP_INFO(this->node->get_logger(), "Get LiDAR, its header time: %.6f", cur_head_time);
+  RCLCPP_DEBUG(this->node->get_logger(), "Get LiDAR, its header time: %.6f", cur_head_time);
   if (cur_head_time < last_timestamp_lidar)
   {
     RCLCPP_ERROR(this->node->get_logger(), "lidar loop back, clear buffer");
     lid_raw_data_buffer.clear();
+    lid_header_time_buffer.clear();
   }
-  RCLCPP_INFO(this->node->get_logger(), "get point cloud at time: %.6f", stamp2Sec(msg->header.stamp));
+  RCLCPP_DEBUG(this->node->get_logger(), "get point cloud at time: %.6f", stamp2Sec(msg->header.stamp));
   PointCloudXYZI::Ptr ptr(new PointCloudXYZI());
   p_pre->process(msg, ptr);
 
@@ -1792,9 +1794,48 @@ void LIVMapper::publish_mavros(const rclcpp::Publisher<geometry_msgs::msg::PoseS
 
 void LIVMapper::publish_path(const rclcpp::Publisher<nav_msgs::msg::Path>::SharedPtr &pubPath)
 {
+  if (pubPath->get_subscription_count() == 0)
+  {
+    return;
+  }
+
   set_posestamp(msg_body_pose.pose);
-  msg_body_pose.header.stamp = this->node->get_clock()->now();
+  const auto now_stamp = this->node->get_clock()->now();
+  msg_body_pose.header.stamp = now_stamp;
   msg_body_pose.header.frame_id = initial_frame;
-  path.poses.push_back(msg_body_pose);
-  pubPath->publish(path);
+
+  constexpr double kMinPathDistSq = 0.05 * 0.05;  // 5 cm 位移门限，静止不重复堆积
+  constexpr size_t kMaxPathPoses = 1200;          // 轨迹上限，防止长时间运行序列化爆炸
+  bool appended = false;
+  if (path.poses.empty())
+  {
+    path.poses.push_back(msg_body_pose);
+    appended = true;
+  }
+  else
+  {
+    const auto &prev = path.poses.back().pose.position;
+    const double dx = msg_body_pose.pose.position.x - prev.x;
+    const double dy = msg_body_pose.pose.position.y - prev.y;
+    const double dz = msg_body_pose.pose.position.z - prev.z;
+    if ((dx * dx + dy * dy + dz * dz) >= kMinPathDistSq)
+    {
+      path.poses.push_back(msg_body_pose);
+      if (path.poses.size() > kMaxPathPoses)
+      {
+        path.poses.erase(path.poses.begin());
+      }
+      appended = true;
+    }
+  }
+
+  static double last_pub_sec = 0.0;
+  const double cur_sec = now_stamp.seconds();
+  if (appended || (cur_sec - last_pub_sec) >= 1.0)
+  {
+    path.header.stamp = now_stamp;
+    path.header.frame_id = initial_frame;
+    pubPath->publish(path);
+    last_pub_sec = cur_sec;
+  }
 }

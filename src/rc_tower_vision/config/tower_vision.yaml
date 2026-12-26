@@ -35,7 +35,8 @@ rc_tower_vision:
     color_height: 480
     depth_width: 848
     depth_height: 480
-    fps: 30
+    fps: 15
+    max_fps: 4.0                       # 视觉推理节流上限 (Hz)，可在运行期用 ros2 param set 动态调
     depth_preset: "Medium Density"
     max_laser_power: true
     enable_depth_filter: true
@@ -75,3 +76,15 @@ rc_tower_vision:
     debug_image_topic: "/vision/debug_image"
     publish_debug_image: true          # 调试期开启，比赛追求极致帧率可动态关掉
     log_interval_s: 1.5
+
+    # ---- 9. LiDAR + RGB-D 距离加权视锥融合（近用相机、远用雷达平滑过渡）----
+    # 物块边长与 D435i 实测噪声方程 sigma_Z(Z)=base+quad*Z^2 自动从 LH_shiJue 配置读取
+    lidar_fusion_enabled: true         # 支持运行期 ros2 param set 实时开关
+    lidar_cloud_topic: "/cloud_registered"
+    lidar_window_s: 0.75               # 累积最近 0.75s 去畸变雷达点云提升远距密度
+    lidar_sigma_m: 0.020               # Mid-360 测距标准差 (m)，与 D435i 实测模型交点约 2.88m
+    lidar_min_fusion_dist_m: 1.50      # 1.5m 内纯用 D435i，避免 29cm 基线近距视差遮挡
+    lidar_ramp_width_m: 0.50           # 1.5m~2.0m 平滑引入雷达权重，无跳变
+    lidar_box_shrink_ratio: 0.10       # YOLO 2D 框向内收缩 10% 防边缘背景墙串扰
+    lidar_min_points: 8                # 视锥前景最少点数门限
+    lidar_draw_debug_points: true      # 在 /vision/debug_image 叠加雷达投影点便于肉眼核验对齐

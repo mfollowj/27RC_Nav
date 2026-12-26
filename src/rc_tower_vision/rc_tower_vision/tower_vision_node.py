@@ -37,12 +37,18 @@ from rcl_interfaces.msg import SetParametersResult
 from cv_bridge import CvBridge
 from geometry_msgs.msg import PoseArray
 from nav_msgs.msg import Odometry
-from sensor_msgs.msg import CameraInfo, Image
+from sensor_msgs.msg import CameraInfo, Image, PointCloud2
 from std_msgs.msg import String
 from visualization_msgs.msg import MarkerArray
 from tf2_ros import Buffer, TransformException, TransformListener
 import message_filters
 
+from .lidar_fusion import (
+    LidarFrustumFuser,
+    LidarFusionConfig,
+    SlidingCloudBuffer,
+    parse_pointcloud2_xyz,
+)
 from .markers import build_marker_array, build_pose_array
 
 
@@ -74,9 +80,33 @@ def _stamp_to_sec(stamp) -> float:
     return float(stamp.sec) + float(stamp.nanosec) * 1e-9
 
 
-def _draw_debug_overlay(rgb_bgr: np.ndarray, v6_blocks: list, frame_4d: dict, K: np.ndarray, draw_fn) -> np.ndarray:
-    """轻量调试图：3D 立方体线框 + 2D 框 + 类型与地图坐标文字。"""
+def _draw_debug_overlay(
+    rgb_bgr: np.ndarray,
+    v6_blocks: list,
+    frame_4d: dict,
+    K: np.ndarray,
+    draw_fn,
+    lidar_debug: dict[str, Any] | None = None,
+) -> np.ndarray:
+    """轻量调试图：3D 立方体线框 + 雷达投影点 + 2D 框 + 类型与地图坐标文字。"""
     vis = draw_fn(rgb_bgr, v6_blocks, K, panel_w=0)
+
+    # 叠加雷达投影点，供现场肉眼核验外参对齐与框内前景聚类
+    if lidar_debug is not None:
+        bg_uv = lidar_debug.get('bg_uv')
+        bg_z = lidar_debug.get('bg_z')
+        if bg_uv is not None and len(bg_uv) > 0 and bg_z is not None:
+            for (pu, pv), pz in zip(bg_uv, bg_z):
+                ix, iy = int(round(float(pu))), int(round(float(pv)))
+                # 近暖远冷（0.5m 橙黄 -> 6m 浅蓝）
+                t = min(1.0, max(0.0, (float(pz) - 0.5) / 5.5))
+                col_pt = (int(60 + 190 * t), int(180 - 60 * t), int(230 - 190 * t))
+                cv2.circle(vis, (ix, iy), 1, col_pt, -1)
+        for inl in lidar_debug.get('inlier_uv') or []:
+            if inl is not None and len(inl) > 0:
+                for pu, pv in inl:
+                    cv2.circle(vis, (int(round(float(pu))), int(round(float(pv)))), 2, (0, 255, 100), -1)
+
     color_map = {
         'CLEAR_4D': (0, 235, 80),
         'SINGLE_PLANE_4D': (255, 220, 0),
@@ -94,18 +124,22 @@ def _draw_debug_overlay(rgb_bgr: np.ndarray, v6_blocks: list, frame_4d: dict, K:
         col = color_map.get(st, (200, 200, 200))
         cv2.rectangle(vis, (x0, y0), (x1, y1), col, 2)
         p4 = b.get('pose_4d') or {}
+        lf = b.get('lidar_fusion') or {}
+        lf_tag = f' L{int(round(float(lf["w_lidar"]) * 100))}%' if lf.get('used') and lf.get('w_lidar') is not None else ''
         if p4.get('x_m') is not None and p4.get('y_m') is not None and p4.get('z_m') is not None:
             yaw_s = f'{p4["yaw_deg"]:+.1f}d' if p4.get('yaw_deg') is not None else 'N/A'
-            label = f'{b["class_name"]} ({p4["x_m"]:+.2f},{p4["y_m"]:+.2f},{p4["z_m"]:+.2f}) {yaw_s}'
+            label = f'{b["class_name"]} ({p4["x_m"]:+.2f},{p4["y_m"]:+.2f},{p4["z_m"]:+.2f}) {yaw_s}{lf_tag}'
         else:
             label = f'{b["class_name"]} [{st}]'
         ty = max(18, y0 - 6)
         cv2.putText(vis, label, (x0, ty), cv2.FONT_HERSHEY_SIMPLEX, 0.50, (0, 0, 0), 3, cv2.LINE_AA)
         cv2.putText(vis, label, (x0, ty), cv2.FONT_HERSHEY_SIMPLEX, 0.50, col, 1, cv2.LINE_AA)
 
+    lf_cnt = int(frame_4d.get('summary', {}).get('lidar_fused', 0))
+    lf_hdr = f' | L-fused={lf_cnt}' if lf_cnt > 0 else ''
     hdr = (
         f'frame={frame_4d.get("frame_id")} | blocks={frame_4d["summary"]["total_blocks"]} '
-        f'(clear={frame_4d["summary"]["clear_4d"]}, 1plane={frame_4d["summary"].get("single_plane_4d", 0)})'
+        f'(clear={frame_4d["summary"]["clear_4d"]}, 1plane={frame_4d["summary"].get("single_plane_4d", 0)}){lf_hdr}'
     )
     cv2.putText(vis, hdr, (10, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.62, (0, 0, 0), 3, cv2.LINE_AA)
     cv2.putText(vis, hdr, (10, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.62, (0, 255, 255), 1, cv2.LINE_AA)
@@ -182,6 +216,7 @@ class TowerVisionNode(Node):
             window_size=int(self.get_parameter('temporal_window_size').value),
             tf_tolerance_s=max(0.05, float(self.get_parameter('tf_timeout_s').value) + 0.05),
         )
+        self._PipelineCls = TowerPoseV6Pipeline
         self._pipe = TowerPoseV6Pipeline(self._cfg)
         self._pipe_lock = threading.Lock()
 
@@ -215,6 +250,36 @@ class TowerVisionNode(Node):
         odom_topic = str(self.get_parameter('odom_topic').value).strip()
         if odom_topic:
             self.create_subscription(Odometry, odom_topic, self._on_odom, 10)
+
+        # LiDAR + RGB-D 距离加权视锥融合（自动读取 LH_shiJue 实测 D435i 噪声模型与物块边长）
+        cam_noise_base = float(getattr(self._cfg, 'depth_noise_base_m', 0.0005))
+        cam_noise_quad = float(getattr(self._cfg, 'depth_noise_quad_coeff', 0.00235))
+        self._cloud_buf = SlidingCloudBuffer(
+            window_s=float(self.get_parameter('lidar_window_s').value),
+            max_frames=12,
+            max_points=32000,
+        )
+        self._lidar_fuser = LidarFrustumFuser(
+            LidarFusionConfig(
+                enabled=bool(self.get_parameter('lidar_fusion_enabled').value),
+                lidar_sigma_m=float(self.get_parameter('lidar_sigma_m').value),
+                cam_noise_base_m=cam_noise_base,
+                cam_noise_quad_coeff=cam_noise_quad,
+                min_fusion_dist_m=float(self.get_parameter('lidar_min_fusion_dist_m').value),
+                ramp_width_m=float(self.get_parameter('lidar_ramp_width_m').value),
+                box_shrink_ratio=float(self.get_parameter('lidar_box_shrink_ratio').value),
+                min_points=int(self.get_parameter('lidar_min_points').value),
+                draw_debug_points=bool(self.get_parameter('lidar_draw_debug_points').value),
+            )
+        )
+        lidar_topic = str(self.get_parameter('lidar_cloud_topic').value).strip()
+        if lidar_topic:
+            self.create_subscription(
+                PointCloud2,
+                lidar_topic,
+                self._on_cloud,
+                QoSPresetProfiles.SENSOR_DATA.value,
+            )
 
         # 动态参数回调
         self.add_on_set_parameters_callback(self._on_params_changed)
@@ -260,10 +325,13 @@ class TowerVisionNode(Node):
             'color_height': 480,
             'depth_width': 848,
             'depth_height': 480,
-            'fps': 30,
+            'fps': 15,
+            'max_fps': 4.0,
             'depth_preset': 'Medium Density',
             'max_laser_power': True,
             'enable_depth_filter': True,
+            'reconnect_timeout_s': 2.5,
+            'reconnect_interval_s': 1.5,
             'publish_raw_rgb': True,
             'publish_raw_depth': False,
             'color_topic': '/camera/color/image_raw',
@@ -292,6 +360,15 @@ class TowerVisionNode(Node):
             'debug_image_topic': '/vision/debug_image',
             'publish_debug_image': True,
             'log_interval_s': 1.5,
+            'lidar_fusion_enabled': True,
+            'lidar_cloud_topic': '/cloud_registered',
+            'lidar_window_s': 0.75,
+            'lidar_sigma_m': 0.020,
+            'lidar_min_fusion_dist_m': 1.50,
+            'lidar_ramp_width_m': 0.50,
+            'lidar_box_shrink_ratio': 0.10,
+            'lidar_min_points': 8,
+            'lidar_draw_debug_points': True,
         }
         for k, v in defaults.items():
             self.declare_parameter(k, v)
@@ -313,6 +390,14 @@ class TowerVisionNode(Node):
                     ground_z = float(p.value)
                 elif p.name == 'temporal_fusion':
                     cur = replace(cur, temporal_fusion=bool(p.value))
+                elif p.name == 'lidar_fusion_enabled':
+                    self._lidar_fuser.cfg.enabled = bool(p.value)
+                elif p.name == 'lidar_sigma_m':
+                    self._lidar_fuser.cfg.lidar_sigma_m = float(p.value)
+                elif p.name == 'lidar_min_fusion_dist_m':
+                    self._lidar_fuser.cfg.min_fusion_dist_m = float(p.value)
+                elif p.name == 'lidar_draw_debug_points':
+                    self._lidar_fuser.cfg.draw_debug_points = bool(p.value)
             cur = replace(cur, known_ground_z_m=(ground_z if enable_gp else None))
             self._cfg = cur
             self._pipe.cfg = cur
@@ -329,6 +414,28 @@ class TowerVisionNode(Node):
             self._odom_lin_vel = lin
             self._odom_ang_vel_dps = ang_dps
             self._odom_last_t = time.monotonic()
+
+    def _on_cloud(self, msg: PointCloud2) -> None:
+        if not self._lidar_fuser.cfg.enabled:
+            return
+        pts = parse_pointcloud2_xyz(msg, max_range_m=10.0)
+        if pts.shape[0] > 0:
+            self._cloud_buf.push(pts, msg.header.frame_id or 'odom', time.monotonic())
+
+    def _get_world_cloud(self, world_frame: str) -> np.ndarray:
+        pts, cloud_frame = self._cloud_buf.snapshot(
+            time.monotonic(), window_s=float(self.get_parameter('lidar_window_s').value)
+        )
+        if pts.shape[0] == 0:
+            return pts
+        if cloud_frame and world_frame and cloud_frame != world_frame:
+            try:
+                tf_msg = self._tf_buffer.lookup_transform(world_frame, cloud_frame, Time())
+                T_wc = _transform_to_matrix(tf_msg)
+                pts = (pts.astype(np.float64) @ T_wc[:3, :3].T + T_wc[:3, 3]).astype(np.float32)
+            except TransformException:
+                return np.empty((0, 3), dtype=np.float32)
+        return pts
 
     def _lookup_world_tf(self, stamp, optical_frame: str, up_fallback: np.ndarray | None) -> tuple[np.ndarray | None, str]:
         target_frame = str(self.get_parameter('target_frame').value)
@@ -377,6 +484,23 @@ class TowerVisionNode(Node):
         """核心单帧入口：YOLO -> 运动门控 -> TF 查询 -> TowerPose V6.0 -> 发布 ROS 2 话题。"""
         stamp_s = _stamp_to_sec(stamp)
         imu_st = dict(imu_state or {})
+
+        # 先做运动门控再跑 YOLO：车高速移动/急转时直接跳过重型推理，大幅省 CPU
+        gated, gate_reason = self._check_motion_gate(imu_st)
+        if gated:
+            imu_st['motion_unstable'] = True
+            imu_st['motion_reason'] = gate_reason
+            frame_4d = self._format_motion_gated_frame(stamp_s, [], imu_st, 0.0, preset_name=preset_label)
+            rgb_out = (
+                cv2.rotate(rgb_bgr, cv2.ROTATE_180)
+                if bool(self.get_parameter('rotate_180').value)
+                and bool(self.get_parameter('publish_debug_image').value)
+                and self._pub_debug.get_subscription_count() > 0
+                else rgb_bgr
+            )
+            self._publish_outputs(frame_4d, [], rgb_out, K, stamp)
+            return frame_4d
+
         if bool(self.get_parameter('rotate_180').value):
             rgb_bgr = cv2.rotate(rgb_bgr, cv2.ROTATE_180)
             depth_m = cv2.rotate(depth_m, cv2.ROTATE_180)
@@ -391,23 +515,6 @@ class TowerVisionNode(Node):
         with self._pipe_lock:
             dets = self._detector(rgb_bgr, timestamp_s=stamp_s)
         yolo_ms = 1000.0 * (time.monotonic() - t0)
-
-        gated, gate_reason = self._check_motion_gate(imu_st)
-        if gated:
-            imu_st['motion_unstable'] = True
-            imu_st['motion_reason'] = gate_reason
-            raw_yolo = [
-                {
-                    'class_id': d.class_id,
-                    'yolo_class': self._CLASS_NAMES[d.class_id],
-                    'conf': d.confidence,
-                    'xyxy': list(d.bbox_xyxy),
-                }
-                for d in dets
-            ]
-            frame_4d = self._format_motion_gated_frame(stamp_s, raw_yolo, imu_st, yolo_ms, preset_name=preset_label)
-            self._publish_outputs(frame_4d, [], rgb_bgr, K, stamp)
-            return frame_4d
 
         # 几何分支可选缩放到宽 640 提速
         h, w = rgb_bgr.shape[:2]
@@ -467,17 +574,35 @@ class TowerVisionNode(Node):
             preset_name=preset_label,
             require_corner=bool(self.get_parameter('require_corner').value),
         )
-        self._publish_outputs(frame_4d, v6_out.blocks, rgb_bgr, K, stamp)
+
+        # LiDAR + RGB-D 距离加权视锥融合（远距补偿深度漂移，近距保持纯 D435i）
+        lidar_debug = None
+        if self._lidar_fuser.cfg.enabled and T_w_opt is not None and world_frame != 'camera_level_world':
+            pts_world = self._get_world_cloud(world_frame)
+            if pts_world.shape[0] > 0:
+                lidar_debug = self._lidar_fuser.fuse_frame_4d(
+                    frame_4d, pts_world, T_w_opt, K, w, h
+                )
+
+        self._publish_outputs(frame_4d, v6_out.blocks, rgb_bgr, K, stamp, lidar_debug=lidar_debug)
         return frame_4d
 
-    def _publish_outputs(self, frame_4d: dict, v6_blocks: list, rgb_bgr: np.ndarray, K: np.ndarray, stamp) -> None:
+    def _publish_outputs(
+        self,
+        frame_4d: dict,
+        v6_blocks: list,
+        rgb_bgr: np.ndarray,
+        K: np.ndarray,
+        stamp,
+        lidar_debug: dict[str, Any] | None = None,
+    ) -> None:
         payload = self._json_safe(frame_4d)
         self._pub_json.publish(String(data=json.dumps(payload, ensure_ascii=False)))
         self._pub_poses.publish(build_pose_array(payload, stamp))
         self._pub_markers.publish(build_marker_array(payload, stamp))
 
         if bool(self.get_parameter('publish_debug_image').value) and self._pub_debug.get_subscription_count() > 0:
-            vis = _draw_debug_overlay(rgb_bgr, v6_blocks, payload, K, self._draw_v6_blocks)
+            vis = _draw_debug_overlay(rgb_bgr, v6_blocks, payload, K, self._draw_v6_blocks, lidar_debug=lidar_debug)
             img_msg = self._bridge.cv2_to_imgmsg(vis, encoding='bgr8')
             img_msg.header.stamp = stamp
             img_msg.header.frame_id = str(self.get_parameter('optical_frame').value)
@@ -572,138 +697,199 @@ class TowerVisionNode(Node):
             start_d435i_imu_sensor,
         ) = self._rs_helpers
 
-        cw = int(self.get_parameter('color_width').value)
-        ch = int(self.get_parameter('color_height').value)
-        dw = int(self.get_parameter('depth_width').value)
-        dh = int(self.get_parameter('depth_height').value)
-        fps = int(self.get_parameter('fps').value)
+        cw_req = int(self.get_parameter('color_width').value)
+        ch_req = int(self.get_parameter('color_height').value)
+        dw_req = int(self.get_parameter('depth_width').value)
+        dh_req = int(self.get_parameter('depth_height').value)
+        fps_req = int(self.get_parameter('fps').value)
         serial = str(self.get_parameter('realsense_serial').value).strip()
         opt_frame = str(self.get_parameter('optical_frame').value)
+        reconnect_timeout_s = max(0.0, float(self.get_parameter('reconnect_timeout_s').value))
+        reconnect_interval_s = max(0.5, float(self.get_parameter('reconnect_interval_s').value))
 
-        camera = rs.pipeline()
-        profile = None
-        for cfg_try in [(cw, ch, dw, dh, fps), (848, 480, 848, 480, 30), (640, 480, 640, 480, 30)]:
-            try:
-                rs_cfg = rs.config()
-                if serial:
-                    rs_cfg.enable_device(serial)
-                rs_cfg.enable_stream(rs.stream.depth, cfg_try[2], cfg_try[3], rs.format.z16, cfg_try[4])
-                rs_cfg.enable_stream(rs.stream.color, cfg_try[0], cfg_try[1], rs.format.bgr8, cfg_try[4])
-                profile = camera.start(rs_cfg)
-                cw, ch, dw, dh, fps = cfg_try
-                break
-            except RuntimeError as exc:
-                self.get_logger().warn(f'D435i 流 {cfg_try} 启动失败 ({exc})，尝试回退...')
-        if profile is None:
-            self.get_logger().error('未能启动 RealSense D435i，请检查 USB 3.0 连接。')
-            return
-
-        device = profile.get_device()
-        try:
-            for sensor in device.query_sensors():
-                if sensor.is_color_sensor() and sensor.supports(rs.option.auto_exposure_priority):
-                    sensor.set_option(rs.option.auto_exposure_priority, 0.0)
-        except Exception:
-            pass
-
-        preset = str(self.get_parameter('depth_preset').value)
-        try:
-            ds_cfg = configure_d435i_depth_sensor(
-                device,
-                preset_name=preset,
-                max_laser_power=bool(self.get_parameter('max_laser_power').value),
-            )
-            self.get_logger().info(f'D435i 已启动 {cw}x{ch}@{fps}FPS | {ds_cfg}')
-        except Exception as exc:
-            self.get_logger().warn(f'D435i 预设配置跳过: {exc}')
-
-        depth_filters = create_d435i_depth_filters() if bool(self.get_parameter('enable_depth_filter').value) else None
-        imu_est = ImuGravityEstimator(
-            max_lin_accel_mps2=float(self.get_parameter('max_lin_accel_mps2').value),
-            max_gyro_rad_s=math.radians(float(self.get_parameter('max_gyro_dps').value)),
-        )
-        motion_sensor = None
-        try:
-            motion_sensor, a_fps, g_fps = start_d435i_imu_sensor(device, profile.get_stream(rs.stream.color), imu_est)
-            self.get_logger().info(f'D435i IMU 已开启 (Accel {a_fps}Hz / Gyro {g_fps}Hz)')
-        except Exception as exc:
-            self.get_logger().warn(f'D435i IMU 启动跳过: {exc}')
-            imu_est = None
-
-        align = rs.align(rs.stream.color)
-        depth_scale = device.first_depth_sensor().get_depth_scale()
-        intr = profile.get_stream(rs.stream.color).as_video_stream_profile().intrinsics
-        K = np.array([[intr.fx, 0.0, intr.ppx], [0.0, intr.fy, intr.ppy], [0.0, 0.0, 1.0]], dtype=np.float64)
-
-        cam_info_tpl = CameraInfo()
-        cam_info_tpl.header.frame_id = opt_frame
-        cam_info_tpl.width = int(intr.width)
-        cam_info_tpl.height = int(intr.height)
-        cam_info_tpl.distortion_model = 'plumb_bob'
-        cam_info_tpl.d = [float(c) for c in intr.coeffs]
-        cam_info_tpl.k = [float(v) for v in K.ravel()]
-        cam_info_tpl.r = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
-        cam_info_tpl.p = [
-            float(intr.fx), 0.0, float(intr.ppx), 0.0,
-            0.0, float(intr.fy), float(intr.ppy), 0.0,
-            0.0, 0.0, 1.0, 0.0,
-        ]
-
-        try:
-            while not self._stop_event.is_set() and rclpy.ok():
+        attempt = 0
+        while not self._stop_event.is_set() and rclpy.ok():
+            attempt += 1
+            camera = rs.pipeline()
+            profile = None
+            cw, ch, dw, dh, fps = cw_req, ch_req, dw_req, dh_req, fps_req
+            for cfg_try in [(cw_req, ch_req, dw_req, dh_req, fps_req), (848, 480, 848, 480, 30), (640, 480, 640, 480, 30)]:
+                if self._stop_event.is_set() or not rclpy.ok():
+                    return
                 try:
-                    fs = camera.wait_for_frames(timeout_ms=1000)
-                except RuntimeError:
-                    continue
-                rx_mono = time.monotonic()
-                stamp = self.get_clock().now().to_msg()
-                aligned = align.process(fs)
-                c_frame = aligned.get_color_frame()
-                d_frame = aligned.get_depth_frame()
-                if not c_frame or not d_frame:
-                    continue
-
-                raw_rgb = np.asanyarray(c_frame.get_data()).copy()
-                # 先把原始 RGB 发给 FAST-LIVO2，避免被 YOLO/V6 计算阻塞
-                if self._pub_raw_rgb is not None:
-                    rgb_msg = self._bridge.cv2_to_imgmsg(raw_rgb, encoding='bgr8')
-                    rgb_msg.header.stamp = stamp
-                    rgb_msg.header.frame_id = opt_frame
-                    self._pub_raw_rgb.publish(rgb_msg)
-                if self._pub_raw_info is not None:
-                    cam_info_tpl.header.stamp = stamp
-                    self._pub_raw_info.publish(cam_info_tpl)
-
-                d_frame = apply_d435i_depth_filters(d_frame, depth_filters)
-                depth_u16 = np.asanyarray(d_frame.get_data()).copy()
-                if self._pub_raw_depth is not None:
-                    d_msg = self._bridge.cv2_to_imgmsg(depth_u16, encoding='16UC1')
-                    d_msg.header.stamp = stamp
-                    d_msg.header.frame_id = opt_frame
-                    self._pub_raw_depth.publish(d_msg)
-
-                depth_m = depth_u16.astype(np.float32) * float(depth_scale)
-                depth_m[(depth_m <= 0.2) | (depth_m >= 8.0)] = np.nan
-                rgb_u, depth_u = self._undistort_pair(raw_rgb, depth_m, K, intr.coeffs)
-
-                if imu_est is not None:
-                    imu_snap = imu_est.snapshot(rx_mono)
-                    up_c = imu_snap['up_color'] if imu_snap['ready'] and not imu_snap['stale'] else None
-                else:
-                    imu_snap = {}
-                    up_c = None
-
-                self.process_rgbd_frame(
-                    rgb_u, depth_u, K, stamp, opt_frame, imu_state=imu_snap, up_color=up_c, preset_label=preset
+                    rs_cfg = rs.config()
+                    if serial:
+                        rs_cfg.enable_device(serial)
+                    rs_cfg.enable_stream(rs.stream.depth, cfg_try[2], cfg_try[3], rs.format.z16, cfg_try[4])
+                    rs_cfg.enable_stream(rs.stream.color, cfg_try[0], cfg_try[1], rs.format.bgr8, cfg_try[4])
+                    profile = camera.start(rs_cfg)
+                    cw, ch, dw, dh, fps = cfg_try
+                    break
+                except RuntimeError as exc:
+                    self.get_logger().warn(f'D435i 流 {cfg_try} 启动失败 ({exc})，尝试回退...')
+            if profile is None:
+                self.get_logger().warn(
+                    f'未能启动 RealSense D435i（第 {attempt} 次），{reconnect_interval_s:.1f}s 后自动重试...'
                 )
-        finally:
-            if motion_sensor is not None:
+                self._stop_event.wait(reconnect_interval_s)
+                continue
+
+            if attempt > 1:
+                with self._pipe_lock:
+                    self._pipe = self._PipelineCls(self._cfg)
+                self.get_logger().info(f'RealSense D435i 第 {attempt} 次重连成功，已重置世界模型状态')
+
+            device = profile.get_device()
+            try:
+                for sensor in device.query_sensors():
+                    if sensor.is_color_sensor() and sensor.supports(rs.option.auto_exposure_priority):
+                        sensor.set_option(rs.option.auto_exposure_priority, 0.0)
+            except Exception:
+                pass
+
+            preset = str(self.get_parameter('depth_preset').value)
+            try:
+                ds_cfg = configure_d435i_depth_sensor(
+                    device,
+                    preset_name=preset,
+                    max_laser_power=bool(self.get_parameter('max_laser_power').value),
+                )
+                self.get_logger().info(f'D435i 已启动 {cw}x{ch}@{fps}FPS | {ds_cfg}')
+            except Exception as exc:
+                self.get_logger().warn(f'D435i 预设配置跳过: {exc}')
+
+            depth_filters = create_d435i_depth_filters() if bool(self.get_parameter('enable_depth_filter').value) else None
+            imu_est = ImuGravityEstimator(
+                max_lin_accel_mps2=float(self.get_parameter('max_lin_accel_mps2').value),
+                max_gyro_rad_s=math.radians(float(self.get_parameter('max_gyro_dps').value)),
+            )
+            motion_sensor = None
+            try:
+                motion_sensor, a_fps, g_fps = start_d435i_imu_sensor(device, profile.get_stream(rs.stream.color), imu_est)
+                self.get_logger().info(f'D435i IMU 已开启 (Accel {a_fps}Hz / Gyro {g_fps}Hz)')
+            except Exception as exc:
+                self.get_logger().warn(f'D435i IMU 启动跳过: {exc}')
+                imu_est = None
+
+            align = rs.align(rs.stream.color)
+            depth_scale = device.first_depth_sensor().get_depth_scale()
+            intr = profile.get_stream(rs.stream.color).as_video_stream_profile().intrinsics
+            K = np.array([[intr.fx, 0.0, intr.ppx], [0.0, intr.fy, intr.ppy], [0.0, 0.0, 1.0]], dtype=np.float64)
+
+            cam_info_tpl = CameraInfo()
+            cam_info_tpl.header.frame_id = opt_frame
+            cam_info_tpl.width = int(intr.width)
+            cam_info_tpl.height = int(intr.height)
+            cam_info_tpl.distortion_model = 'plumb_bob'
+            cam_info_tpl.d = [float(c) for c in intr.coeffs]
+            cam_info_tpl.k = [float(v) for v in K.ravel()]
+            cam_info_tpl.r = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
+            cam_info_tpl.p = [
+                float(intr.fx), 0.0, float(intr.ppx), 0.0,
+                0.0, float(intr.fy), float(intr.ppy), 0.0,
+                0.0, 0.0, 1.0, 0.0,
+            ]
+
+            last_frame_mono = time.monotonic()
+            last_proc_mono = 0.0
+            need_reconnect = False
+            try:
+                while not self._stop_event.is_set() and rclpy.ok():
+                    try:
+                        fs = camera.wait_for_frames(timeout_ms=1000)
+                    except RuntimeError as exc:
+                        elapsed = time.monotonic() - last_frame_mono
+                        if reconnect_timeout_s > 0.0 and elapsed >= reconnect_timeout_s:
+                            self.get_logger().warn(
+                                f'D435i 连续 {elapsed:.1f}s 无帧或 USB 异常 ({exc})，准备自动重连...'
+                            )
+                            need_reconnect = True
+                            break
+                        continue
+                    rx_mono = time.monotonic()
+                    last_frame_mono = rx_mono
+                    stamp = self.get_clock().now().to_msg()
+
+                    need_raw_rgb = self._pub_raw_rgb is not None and self._pub_raw_rgb.get_subscription_count() > 0
+                    need_raw_info = self._pub_raw_info is not None and self._pub_raw_info.get_subscription_count() > 0
+                    need_raw_depth = self._pub_raw_depth is not None and self._pub_raw_depth.get_subscription_count() > 0
+
+                    # 在 align.process / 深度滤波 / YOLO 之前按 max_fps 节流，跳过多余帧
+                    max_fps = float(self.get_parameter('max_fps').value)
+                    if max_fps > 0.0 and (rx_mono - last_proc_mono) < (1.0 / max_fps):
+                        if need_raw_rgb:
+                            raw_c = fs.get_color_frame()
+                            if raw_c:
+                                rgb_msg = self._bridge.cv2_to_imgmsg(np.asanyarray(raw_c.get_data()), encoding='bgr8')
+                                rgb_msg.header.stamp = stamp
+                                rgb_msg.header.frame_id = opt_frame
+                                self._pub_raw_rgb.publish(rgb_msg)
+                                if need_raw_info:
+                                    cam_info_tpl.header.stamp = stamp
+                                    self._pub_raw_info.publish(cam_info_tpl)
+                        continue
+                    last_proc_mono = rx_mono
+
+                    aligned = align.process(fs)
+                    c_frame = aligned.get_color_frame()
+                    d_frame = aligned.get_depth_frame()
+                    if not c_frame or not d_frame:
+                        continue
+
+                    raw_rgb = np.asanyarray(c_frame.get_data()).copy()
+                    # 先把原始 RGB 发给 FAST-LIVO2（仅在有订阅者时打包发布，避免白白序列化）
+                    if need_raw_rgb:
+                        rgb_msg = self._bridge.cv2_to_imgmsg(raw_rgb, encoding='bgr8')
+                        rgb_msg.header.stamp = stamp
+                        rgb_msg.header.frame_id = opt_frame
+                        self._pub_raw_rgb.publish(rgb_msg)
+                    if need_raw_info:
+                        cam_info_tpl.header.stamp = stamp
+                        self._pub_raw_info.publish(cam_info_tpl)
+
+                    d_frame = apply_d435i_depth_filters(d_frame, depth_filters)
+                    depth_u16 = np.asanyarray(d_frame.get_data()).copy()
+                    if need_raw_depth:
+                        d_msg = self._bridge.cv2_to_imgmsg(depth_u16, encoding='16UC1')
+                        d_msg.header.stamp = stamp
+                        d_msg.header.frame_id = opt_frame
+                        self._pub_raw_depth.publish(d_msg)
+
+                    depth_m = depth_u16.astype(np.float32) * float(depth_scale)
+                    depth_m[(depth_m <= 0.2) | (depth_m >= 8.0)] = np.nan
+                    rgb_u, depth_u = self._undistort_pair(raw_rgb, depth_m, K, intr.coeffs)
+
+                    if imu_est is not None:
+                        imu_snap = imu_est.snapshot(rx_mono)
+                        up_c = imu_snap['up_color'] if imu_snap['ready'] and not imu_snap['stale'] else None
+                    else:
+                        imu_snap = {}
+                        up_c = None
+
+                    self.process_rgbd_frame(
+                        rgb_u, depth_u, K, stamp, opt_frame, imu_state=imu_snap, up_color=up_c, preset_label=preset
+                    )
+            except Exception as exc:
+                self.get_logger().error(f'D435i 采集循环异常 ({exc})，准备安全重连...')
+                need_reconnect = True
+            finally:
+                if motion_sensor is not None:
+                    try:
+                        motion_sensor.stop()
+                    except Exception:
+                        pass
+                    try:
+                        motion_sensor.close()
+                    except Exception:
+                        pass
                 try:
-                    motion_sensor.stop()
-                    motion_sensor.close()
+                    camera.stop()
                 except Exception:
                     pass
-            camera.stop()
+
+            if not need_reconnect or self._stop_event.is_set() or not rclpy.ok():
+                break
+            self._stop_event.wait(reconnect_interval_s)
 
     # ------------------------------------------------------------------
     # 模式 3：离线 .npz 快照回放

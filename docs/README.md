@@ -21,7 +21,7 @@
 | 调定位、底盘、Nav2 | [源码与配置索引](source_index.md) | 相应 launch、YAML 与实现 |
 | 接雷达、串口或部署 | [上手与部署](getting_started.md) | [mcu_bridge 说明](../src/mcu_bridge/README.md) |
 | 更新依赖或提交代码 | [仓库维护与更新](maintenance.md) | [第三方依赖说明](../third_party/README.md) |
-| 查阅真机调试与排障记录 | [2026-12-26 TR 幽灵 yaw 排障](debug_logs/2026-12-26_tr_ghost_yaw_and_lidar_mount.md) | `docs/debug_logs/` 目录 |
+| 查阅真机调试与排障记录 | [2026-12-26 TR 幽灵 yaw 排障](debug_logs/2026-12-26_tr_ghost_yaw_and_lidar_mount.md)、[2026-12-19 BR 定位/视觉融合与稳定性排障](debug_logs/2026-12-19_br_lio_vision_fusion_and_stability.md) | `docs/debug_logs/` 目录 |
 | 开始做比赛任务 | [Decide 索引](../decision/README.md) | 其中的框架、接口与可行性分析 |
 | 参考其他比赛队伍 | [比赛项目参考](references.md) | 对应原仓库的实际源码与参数 |
 

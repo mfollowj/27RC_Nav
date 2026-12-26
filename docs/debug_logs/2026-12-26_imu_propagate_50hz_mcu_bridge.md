@@ -95,3 +95,26 @@ Livox Mid-360 (15 Hz LiDAR + 200 Hz IMU)
 3. **ROS 2 隔离域实跑冒烟（`RC_DOMAIN_ID=97 ROS_LOCALHOST_ONLY=1`）**：
    - `real_mapping.launch.py`：`ros2 param get /laserMapping uav.imu_rate_odom` 返回 `True`，`initial_frame_id=odom`、`odom_frame_id=base_link`，`/LIVO2/imu_propagate` 发布者正常就绪；
    - `mcu_bridge.launch.py dry_run:=true`：8 项参数全部按 `mcu_bridge.yaml` 正确加载；动态注入测试数据验证 `/mcu_bridge/status` 完整经历 `src=none` → `src=lio` → `src=imu_prop` → 偏差 1.0 m 触发告警回退 `src=lio` → EKF 停更 0.36 s 触发 `EKF 熔断` 告警并在 0.50 s 后停发 `0x01`（`src=none`），`LIVE COORDINATION SMOKE: ALL PASS`。
+
+---
+
+## 6. TR 实机部署与实测验收
+
+- **目标机**：TR 小电脑（`/home/rc/SCU27RC_Nav`，`ROS_DOMAIN_ID=42`，systemd 服务 `robocon-position.service`）。
+- **本机配置保护与备份**：
+  - 同步前先将 `robot/config/lidar_mount.yaml`、`robot/config/mid360_config.json`、`config/livo_mid360.yaml`、`src/mcu_bridge/config/mcu_bridge.yaml`、`robot/start_robot.sh`、`Nav/real/start_robot.sh` 完整备份至 `/tmp/tr_cfg_backup_20261226/`；
+  - 增量同步 `third_party/fast_livo/`（`IMU_Processing.{h,cpp}`、`LIVMapper.{h,cpp}`、`vio.{h,cpp}`）、`src/mcu_bridge/`（代码、配置与单测）、`config/livo_mid360.yaml`、`config/*hik*.yaml`、`robot/launch/real_{mapping,relocalization}.launch.py` 与 `robot/patches/README.md`；
+  - 严格保留 TR 本机 `robot/config/lidar_mount.yaml`（正装 `mount_rpy_deg: [0.0, 0.0, 0.0]`）、`robot/config/mid360_config.json` 与 `robot/start_robot.sh`（默认串口 `MCU_PORT=/dev/ttyUSB0`）。
+- **停服编译与单测**：
+  - 停止 `robocon-position.service` 并确认雷达/LIO/串口进程全部退出后执行编译：
+    - `JOBS=2 ./third_party/build_deps.sh fast_livo`：`Finished <<< fast_livo [46.3s]`；
+    - `colcon build --executor sequential --base-paths src --build-base build --install-base install --packages-select mcu_bridge`：`Finished <<< mcu_bridge [0.60s]`（与 TR 原有非 symlink 安装布局一致）；
+  - TR 本机单测：`test_frame.py`（9/9）与 `test_pose_coordination.py`（4/4）均 `ALL PASS`。
+- **重启服务与实机验收结果**（重启后顺带清理了僵死的 `ros2 daemon`，避免 `wait_topic` 误超时）：
+  - **服务状态**：`systemctl is-active robocon-position.service` → `active`；
+  - **`/LIVO2/imu_propagate`**：`frame_id='odom'`、`child_frame_id='base_link'`，4 s 实测 **188.2 Hz**（754 帧），静止位姿 `(-0.0007, -0.0001, -0.0054)`、`q.w=1.0000`、`yaw=-0.10°`；
+  - **`/aft_mapped_to_init`**：`frame_id='odom'`、`child_frame_id='base_link'`，4 s 实测 **15.1 Hz**（60 帧），静止位姿 `(-0.0011, 0.0005, -0.0053)`、`q.w=1.0000`、`yaw=-0.08°`（重力对齐 `Gravity: 0.1187 0.0237 -9.8093`，无幽灵 yaw）；
+  - **`/mcu_bridge/status`**：连续 4 秒每秒严格增加 50 帧（`frames=1400 → 1450 → 1500 → 1550`，即 50.0 Hz），`src=imu_prop`、`port_open=True`、`write_errors=0`、`open_errors=0`，`wire cur=(-0.00, -0.00, -0.0° ~ -0.1°)`，`/tmp/robot_mcu.log` 无告警或报错；
+  - **资源占用**：`fastlivo_mapping` ~93.3% CPU / 205 MB RSS、`mcu_bridge_node` ~14.2% CPU / 60 MB RSS、`livox_ros_driver2` ~8.0% CPU / 36 MB RSS；
+  - **配置复核**：TR 本地 `robot/config/lidar_mount.yaml` 仍为 `mount_rpy_deg: [0.0, 0.0, 0.0]`。
+

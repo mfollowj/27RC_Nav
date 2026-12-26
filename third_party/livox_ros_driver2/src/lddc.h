@@ -29,6 +29,7 @@
 
 #include "driver_node.h"
 #include "lds.h"
+#include "comm/timeshare_writer.h"
 
 namespace livox_ros {
 
@@ -92,6 +93,7 @@ class Lddc final {
 
   // void SetRosPub(ros::Publisher *pub) { global_pub_ = pub; };  // NOT USED
   void SetPublishFrq(uint32_t frq) { publish_frq_ = frq; }
+  bool InitTimeShare(bool enable, const std::string& path);
 
  public:
   Lds *lds_;
@@ -105,6 +107,7 @@ class Lddc final {
   void PublishPclMsg(LidarDataQueue *queue, uint8_t index);
 
   void PublishImuData(LidarImuDataQueue& imu_data_queue, const uint8_t index);
+  void UpdateTimeShare(uint64_t scan_start_ns, const StoragePacket& pkg);
 
   void InitPointcloud2MsgHeader(PointCloud2& cloud);
   void InitPointcloud2Msg(const StoragePacket& pkg, PointCloud2& cloud, uint64_t& timestamp);
@@ -156,6 +159,8 @@ class Lddc final {
 #endif
 
   livox_ros::DriverNode *cur_node_;
+  bool timeshare_enabled_ = false;
+  TimeShareWriter timeshare_writer_;
 };
 
 }  // namespace livox_ros

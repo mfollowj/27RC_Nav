@@ -32,6 +32,7 @@
 namespace livox_ros {
 
 std::atomic<bool> PubHandler::is_timestamp_sync_;
+std::atomic<uint32_t> PubHandler::last_time_type_{0};
 
 PubHandler &pub_handler() {
   static PubHandler handler;
@@ -102,6 +103,7 @@ void PubHandler::OnLivoxLidarPointCloudCallback(uint32_t handle, const uint8_t d
     return;
   }
 
+  last_time_type_.store(static_cast<uint32_t>(data->time_type), std::memory_order_relaxed);
   if (data->time_type != kTimestampTypeNoSync) {
     is_timestamp_sync_.store(true);
   } else {

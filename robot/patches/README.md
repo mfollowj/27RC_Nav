@@ -142,6 +142,27 @@ cp robot/patches/LIVMapper.h.orig third_party/fast_livo/include/LIVMapper.h
    - `dt` 合理性检查：跳过 `dt <= 0.0`；若单步 `dt > 0.2 s`，置位 `imu_prop_need_ekf_ = true` 等待下一次 EKF 更新而不再用大 `dt` 积分；同时对 `mean_acc_norm` 和递推结果做有限值校验；
    - 统一锁与队列上限：`handleLIO()`、`handleVIO()`、`imu_cbk()`、`imu_prop_callback()` 对 `latest_ekf_state`、`latest_ekf_time`、`state_update_flg`、`prop_imu_buffer`、`newest_imu` 等共享状态的读写统一使用 `std::lock_guard<std::mutex>(mtx_buffer_imu_prop)`，在解锁后发布消息，并限制 `prop_imu_buffer` 最大长度（`400` 条，约 `2 s @ 200 Hz`）防止 LIO 停更时内存增长。
 
+---
+
+## `livox_ros_driver2` 补丁：`/tmp/timeshare` 硬件时间同步共享内存（2026-12-26）
+
+为按官方 `LIV_handhold` 思路实现 **Mid-360（STM32 PPS+GPRMC GPS Sync）与海康 MV-CS016-10UC（硬件外触发）的跨进程亚毫秒时钟对齐**，在 [third_party/livox_ros_driver2](../../third_party/livox_ros_driver2/) 增加了零第三方依赖的 POSIX `mmap` + Seqlock 共享内存写入器（默认开启，微秒级开销，100% 兼容既有纯 LIO/D435i 链路）。
+
+### 改动清单
+
+| 文件 | 改动说明 |
+| --- | --- |
+| `src/comm/timeshare_writer.h` | 新增 `LivoxTimeShare`（48 字节 packed ABI，`magic=0x54534852` / `"TSHR"`、`version=1`、Seqlock `seq`、`time_type`、`lidar_stamp_ns`、`scan_start_ns`、`host_mono_ns`、`host_wall_ns`）与 `TimeShareWriter`（`open_or_create` + `fchmod(0666)` + `ftruncate` + `mmap` + 原子 Seqlock 写） |
+| `src/comm/pub_handler.h` / `.cpp` | 原子记录 Livox SDK2 最新 `data->time_type`（`0=NoSync`、`1=gPTP/PTP`、`2=GPS`），供驱动诊断同步状态 |
+| `src/lddc.h` / `.cpp` | 新增 `InitTimeShare()` / `UpdateTimeShare()`；在 `PublishCustomPointcloud()` 与 `PublishPointcloud2()` 发布成功后更新 `/tmp/timeshare`（`scan_start_ns = timebase`，`lidar_stamp_ns = scan_start_ns + max_offset_ns`） |
+| `src/livox_ros_driver2.cpp` | ROS 2 节点声明参数 `timeshare_enable`（bool，默认 `true`）与 `timeshare_path`（string，默认 `"/tmp/timeshare"`），启动时打印 `[timeshare] enabled path=...` |
+
+### 重新编译
+
+```bash
+JOBS=2 ./third_party/build_deps.sh livox
+```
+
 ## 配套组件
 
 - `src/relocalization`：从

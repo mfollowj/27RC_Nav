@@ -25,6 +25,7 @@
 #include "lddc.h"
 #include "comm/ldq.h"
 #include "comm/comm.h"
+#include "comm/pub_handler.h"
 
 #include <inttypes.h>
 #include <iostream>
@@ -211,6 +212,9 @@ void Lddc::PublishPointcloud2(LidarDataQueue *queue, uint8_t index) {
     uint64_t timestamp = 0;
     InitPointcloud2Msg(pkg, cloud, timestamp);
     PublishPointcloud2Data(index, timestamp, cloud);
+    if (kOutputToRos == output_type_) {
+      UpdateTimeShare(timestamp, pkg);
+    }
   }
 }
 
@@ -227,7 +231,41 @@ void Lddc::PublishCustomPointcloud(LidarDataQueue *queue, uint8_t index) {
     InitCustomMsg(livox_msg, pkg, index);
     FillPointsToCustomMsg(livox_msg, pkg);
     PublishCustomPointData(livox_msg, index);
+    if (kOutputToRos == output_type_) {
+      UpdateTimeShare(livox_msg.timebase, pkg);
+    }
   }
+}
+
+bool Lddc::InitTimeShare(bool enable, const std::string& path) {
+  timeshare_enabled_ = false;
+  timeshare_writer_.close();
+  if (!enable) {
+    return true;
+  }
+  if (!timeshare_writer_.open_or_create(path)) {
+    return false;
+  }
+  timeshare_enabled_ = true;
+  return true;
+}
+
+void Lddc::UpdateTimeShare(uint64_t scan_start_ns, const StoragePacket& pkg) {
+  if (!timeshare_enabled_ || scan_start_ns == 0) {
+    return;
+  }
+  uint64_t max_offset_ns = 0;
+  for (const auto& pt : pkg.points) {
+    if (pt.offset_time >= scan_start_ns) {
+      const uint64_t off = pt.offset_time - scan_start_ns;
+      if (off < 2000000000ULL && off > max_offset_ns) {
+        max_offset_ns = off;
+      }
+    }
+  }
+  const int64_t scan_start_i64 = static_cast<int64_t>(scan_start_ns);
+  const int64_t lidar_end_i64 = static_cast<int64_t>(scan_start_ns + max_offset_ns);
+  timeshare_writer_.write(lidar_end_i64, scan_start_i64, PubHandler::GetTimeType());
 }
 
 /* for pcl::pxyzi */

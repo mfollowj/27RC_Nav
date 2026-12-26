@@ -131,6 +131,17 @@ cp robot/patches/LIVMapper.h.orig third_party/fast_livo/include/LIVMapper.h
    - 保留 `1c77bfc` 的 `publish_path()` 优化（无订阅者直接返回、`5 cm` 位移门限、`1200` 点滚动上限、静止 `1 Hz` 节流）及 `livox_pcl_cbk()` 逐帧日志降级为 `RCLCPP_DEBUG`。
 5. **`VIOManager::processFrame()` 空图保护**：在 `cv::resize` 前直接返回空图，并统一 resize 到目标 `(width, height)`。
 
+### 9. 200 Hz IMU 递推（`/LIVO2/imu_propagate`）安全加固（2026-12-26）
+
+为配合 `mcu_bridge` 50 Hz 串口 `0x01` 平滑位姿输出，在 `config/livo_mid360.yaml` 开启 `uav.imu_rate_odom: true`，并对 `LIVMapper` 的 IMU 递推链路进行加固：
+
+1. **统一坐标系帧名**：`imu_prop_odom.header.frame_id` 改为 `initial_frame`（不再写死 `"world"`），并显式设置 `child_frame_id = odom_frame`，与 `/aft_mapped_to_init` 保持一致（`odom` → `base_link`）。
+2. **跳变与重建后禁止盲推**：新增 `imu_prop_need_ekf_` 标志并将 `last_t_from_lidar_end_time_` 转为成员变量；`imu_cbk()` 触发 `> 0.2 s` 跳变复位或 `handleLIO()` 重定位归零重建体素地图时，在 `mtx_buffer_imu_prop` 锁保护下清空 `prop_imu_buffer` 并置位 `imu_prop_need_ekf_ = true`、`ekf_finish_once = false`、`state_update_flg = false`，直到下一次 `handleLIO()` / `handleVIO()` 完成 EKF 更新后重新放行。
+3. **`imu_prop_callback()` EKF 新鲜度门控与 `dt` 保护**：
+   - EKF 新鲜度门控：当 `stamp2Sec(newest_imu.header.stamp) - latest_ekf_time > 0.35` 或 `< -0.5` 时，置位 `imu_prop_need_ekf_ = true` 并停止发布 `/LIVO2/imu_propagate`（防 LIO 停更/卡顿时纯 IMU 积分漂飞）；
+   - `dt` 合理性检查：跳过 `dt <= 0.0`；若单步 `dt > 0.2 s`，置位 `imu_prop_need_ekf_ = true` 等待下一次 EKF 更新而不再用大 `dt` 积分；同时对 `mean_acc_norm` 和递推结果做有限值校验；
+   - 统一锁与队列上限：`handleLIO()`、`handleVIO()`、`imu_cbk()`、`imu_prop_callback()` 对 `latest_ekf_state`、`latest_ekf_time`、`state_update_flg`、`prop_imu_buffer`、`newest_imu` 等共享状态的读写统一使用 `std::lock_guard<std::mutex>(mtx_buffer_imu_prop)`，在解锁后发布消息，并限制 `prop_imu_buffer` 最大长度（`400` 条，约 `2 s @ 200 Hz`）防止 LIO 停更时内存增长。
+
 ## 配套组件
 
 - `src/relocalization`：从

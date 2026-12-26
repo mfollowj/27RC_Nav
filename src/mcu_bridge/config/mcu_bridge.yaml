@@ -12,10 +12,19 @@ mcu_bridge:
     dry_run: false
 
     # ---- 位姿 ------------------------------------------------------------
-    # 当前位姿**首选来源**：LIO 的里程计话题（不依赖 LIO 的 TF 帧名叫什么）
+    # 当前位姿**主健康锚点**：LIO 的里程计话题（不依赖 LIO 的 TF 帧名叫什么）
     #   本仓库 fast_livo -> /aft_mapped_to_init；置空则退回 TF(output_frame <- base_frame)
     odom_topic: "/aft_mapped_to_init"
     odom_timeout: 0.5         # 超过这么久没收到里程计就退回 TF
+
+    # 高频 IMU 递推话题（FAST-LIVO2 uav.imu_rate_odom=true 时以 ~200 Hz 发布）
+    #   仅在主锚点 odom_topic 新鲜（< ekf_fuse_timeout）且偏差在门限内时采用，
+    #   使 50 Hz 串口 0x01 不再出现 15 Hz 台阶；留空（""）则关闭并退回纯 odom_topic。
+    imu_odom_topic: "/LIVO2/imu_propagate"
+    imu_odom_timeout: 0.15    # IMU 递推消息超时阈值（s），超时无缝回退 odom_topic
+    ekf_fuse_timeout: 0.35    # EKF 锚点熔断阈值（s）；超过即禁止使用 IMU 递推，防止 LIO 停更盲推
+    imu_max_pos_diff: 0.50    # IMU 递推与最新 LIO 锚点平面距离偏差上限（m）
+    imu_max_yaw_diff_deg: 30.0  # IMU 递推与最新 LIO 锚点航向偏差上限（deg）
 
     # 发给 MCU 的坐标系（也是目标点换算的目标系）。
     #   本仓库 fast_livo 发 odom->base_link，用 "odom"；

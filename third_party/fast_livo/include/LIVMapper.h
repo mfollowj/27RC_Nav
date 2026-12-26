@@ -123,9 +123,11 @@ public:
   StatesGroup imu_propagate, latest_ekf_state;
 
   bool new_imu = false, state_update_flg = false, imu_prop_enable = true, ekf_finish_once = false;
+  bool imu_prop_need_ekf_ = false;
   deque<sensor_msgs::msg::Imu> prop_imu_buffer;
   sensor_msgs::msg::Imu newest_imu;
-  double latest_ekf_time;
+  double latest_ekf_time = 0.0;
+  double last_t_from_lidar_end_time_ = 0.0;
   nav_msgs::msg::Odometry imu_prop_odom;
   rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPtr pubImuPropOdom;
   double imu_time_offset = 0.0;

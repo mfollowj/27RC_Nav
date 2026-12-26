@@ -48,6 +48,11 @@ def yaw_from_quat(q):
     return math.atan2(siny_cosp, cosy_cosp)
 
 
+def wrap_angle(rad):
+    """把角度归一化到 (-pi, pi]。"""
+    return math.atan2(math.sin(rad), math.cos(rad))
+
+
 def quat_rotate(q, vx, vy, vz):
     """用四元数旋转一个向量（不引入 tf_transformations 依赖）。"""
     tx = 2.0 * (q.y * vz - q.z * vy)
@@ -68,10 +73,16 @@ class McuBridge(Node):
         self.declare_parameter('baudrate', 115200)
         self.declare_parameter('output_frame', 'odom')
         self.declare_parameter('base_frame', 'base_link')
-        # 当前位姿首选来源：LIO 的里程计话题（比 TF 稳，不受 LIO 帧名影响）
+        # 当前位姿主健康锚点：LIO 的里程计话题（比 TF 稳，不受 LIO 帧名影响）
         # 置空则只用 TF
         self.declare_parameter('odom_topic', '/aft_mapped_to_init')
         self.declare_parameter('odom_timeout', 0.5)
+        # 高频 IMU 递推话题（FAST-LIVO2 uav.imu_rate_odom=true 时输出）；留空则退回纯 odom_topic
+        self.declare_parameter('imu_odom_topic', '/LIVO2/imu_propagate')
+        self.declare_parameter('imu_odom_timeout', 0.15)
+        self.declare_parameter('ekf_fuse_timeout', 0.35)
+        self.declare_parameter('imu_max_pos_diff', 0.50)
+        self.declare_parameter('imu_max_yaw_diff_deg', 30.0)
         self.declare_parameter('goal_topic', '/goal_pose')
         self.declare_parameter('publish_rate_hz', 50.0)
         self.declare_parameter('target_rate_hz', 10.0)
@@ -113,8 +124,13 @@ class McuBridge(Node):
         self.output_frame = str(g('output_frame').value)
         self.base_frame = str(g('base_frame').value)
         self.goal_topic = str(g('goal_topic').value)
-        self.odom_topic = str(g('odom_topic').value)
+        self.odom_topic = str(g('odom_topic').value).strip()
         self.odom_timeout = float(g('odom_timeout').value)
+        self.imu_odom_topic = str(g('imu_odom_topic').value).strip()
+        self.imu_odom_timeout = float(g('imu_odom_timeout').value)
+        self.ekf_fuse_timeout = float(g('ekf_fuse_timeout').value)
+        self.imu_max_pos_diff = float(g('imu_max_pos_diff').value)
+        self.imu_max_yaw_diff = math.radians(float(g('imu_max_yaw_diff_deg').value))
         self.rate = float(g('publish_rate_hz').value)
         self.target_rate = float(g('target_rate_hz').value)
         self.current_id = int(g('current_id').value) & 0xFF
@@ -159,11 +175,16 @@ class McuBridge(Node):
         self.target = None            # (x, y, yaw) in output_frame
         self.target_frame = None      # 目标点原本的坐标系（日志用）
         self.target_stamp = 0.0
-        self.odom_pose = None         # (x, y, yaw) 来自 odom_topic
+        self.odom_pose = None         # (x, y, yaw) 来自 odom_topic（EKF 健康锚点）
         self.odom_stamp = 0.0
+        self.imu_pose = None          # (x, y, yaw) 来自 imu_odom_topic（200 Hz IMU 递推）
+        self.imu_stamp = 0.0
+        self.pose_source = 'none'     # 当前生效位姿来源：imu_prop / lio / tf / none
         self.velocity = None          # (vx, vy, wz)
         self.velocity_stamp = 0.0
-        self._last_no_tf_warn = 0.0
+        self._last_no_tf_warn = -1e9
+        self._last_imu_diff_warn = -1e9
+        self._last_ekf_fuse_warn = -1e9
         self._last_goal_ok = 0.0
 
         # ---------------- 串口 ----------------
@@ -186,6 +207,9 @@ class McuBridge(Node):
         if self.odom_topic:
             self.create_subscription(Odometry, self.odom_topic,
                                      self._on_odom, 20)
+        if self.imu_odom_topic:
+            self.create_subscription(Odometry, self.imu_odom_topic,
+                                     self._on_imu_odom, 20)
         if self.enable_velocity:
             self.create_subscription(Twist, str(g('cmd_vel_topic').value),
                                      self._on_cmd_vel, 10)
@@ -203,13 +227,18 @@ class McuBridge(Node):
 
         self.get_logger().info(
             'mcu_bridge: %s | %s -> %s | %d/%d Hz | 帧 %s0x%02X {%.0f}0x%02X '
-            '| x/y/yaw ×%.0f/%.0f %s | dry_run=%s'
+            '| x/y/yaw ×%.0f/%.0f %s | odom=%s imu=%s(ekf<=%.2fs imu<=%.2fs '
+            'diff<=%.2fm/%.0f°) | dry_run=%s'
             % (self.port, self.base_frame, self.output_frame,
                self.rate, self.target_rate,
                ('%s%s' % ('[ID] ' if self.with_id else '',
                           '[LEN] ' if self.with_length else '')),
                self.sof, self.pos_scale, self.eof,
                self.pos_scale, self.ang_scale, self.byte_order,
+               self.odom_topic or 'off',
+               self.imu_odom_topic or 'off',
+               self.ekf_fuse_timeout, self.imu_odom_timeout,
+               self.imu_max_pos_diff, math.degrees(self.imu_max_yaw_diff),
                self.dry_run))
 
     # ------------------------------------------------------------------ TF
@@ -222,9 +251,23 @@ class McuBridge(Node):
 
     def _on_odom(self, msg):
         p = msg.pose.pose.position
-        self.odom_pose = (float(p.x), float(p.y),
-                          yaw_from_quat(msg.pose.pose.orientation))
+        x = float(p.x)
+        y = float(p.y)
+        yaw = yaw_from_quat(msg.pose.pose.orientation)
+        if not (math.isfinite(x) and math.isfinite(y) and math.isfinite(yaw)):
+            return
+        self.odom_pose = (x, y, yaw)
         self.odom_stamp = time.monotonic()
+
+    def _on_imu_odom(self, msg):
+        p = msg.pose.pose.position
+        x = float(p.x)
+        y = float(p.y)
+        yaw = yaw_from_quat(msg.pose.pose.orientation)
+        if not (math.isfinite(x) and math.isfinite(y) and math.isfinite(yaw)):
+            return
+        self.imu_pose = (x, y, yaw)
+        self.imu_stamp = time.monotonic()
 
     def _to_mcu_frame(self, pose):
         """odom 系 -> 发给 MCU 的系。
@@ -242,25 +285,68 @@ class McuBridge(Node):
         yaw = math.atan2(math.sin(yaw), math.cos(yaw))
         return (x, y * self.y_sign, yaw * self.yaw_sign)
 
-    def _current_pose(self):
-        # 首选 LIO 里程计话题：机器人上跑 SCURM/New_Nav 的 fast_livo 时，
-        # TF 帧名是 camera_init/aft_mapped，对不上 odom/base_link，
-        # 用话题就不用关心帧名（帧名只在 goal 的坐标系换算时才需要）
-        if self.odom_topic and self.odom_pose is not None and \
-                time.monotonic() - self.odom_stamp < self.odom_timeout:
+    def _current_pose(self, now=None):
+        """协调 200 Hz IMU 递推与 LIO 主锚点，执行偏差拦截与 EKF 断流熔断。
+
+        优先级与安全策略：
+        1. 若 imu_odom_topic 启用、EKF 主锚点健康（< ekf_fuse_timeout）、
+           IMU 递推新鲜（< imu_odom_timeout），且二者平面距离 <= imu_max_pos_diff、
+           航向差 <= imu_max_yaw_diff，则采用 IMU 递推（src=imu_prop）；
+        2. 若 IMU 递推不可用/超时/偏差超限，或 EKF 处于 ekf_fuse_timeout~odom_timeout 之间，
+           但主锚点 LIO 仍新鲜（< odom_timeout），则无缝回退至 odom_pose（src=lio）；
+        3. 若主锚点 LIO 断流（lio_ok 为假），绝不采用 imu_pose，按原有逻辑尝试 TF 回退
+           （src=tf）或返回 None 停发 0x01（src=none）。
+        """
+        if now is None:
+            now = time.monotonic()
+
+        has_odom = bool(self.odom_topic) and (self.odom_pose is not None)
+        lio_age = (now - self.odom_stamp) if has_odom else None
+        lio_ok = (lio_age is not None) and (lio_age < self.odom_timeout)
+        ekf_fuse_ok = (lio_age is not None) and (lio_age < self.ekf_fuse_timeout)
+
+        has_imu = bool(self.imu_odom_topic) and (self.imu_pose is not None)
+        imu_fresh = has_imu and ((now - self.imu_stamp) < self.imu_odom_timeout)
+
+        if self.imu_odom_topic and ekf_fuse_ok and imu_fresh:
+            pos_diff = math.hypot(self.imu_pose[0] - self.odom_pose[0],
+                                  self.imu_pose[1] - self.odom_pose[1])
+            yaw_diff = abs(wrap_angle(self.imu_pose[2] - self.odom_pose[2]))
+            if pos_diff <= self.imu_max_pos_diff and yaw_diff <= self.imu_max_yaw_diff:
+                self.pose_source = 'imu_prop'
+                return self.imu_pose
+            if now - self._last_imu_diff_warn >= 2.0:
+                self._last_imu_diff_warn = now
+                self.get_logger().warn(
+                    'IMU 递推与 LIO 锚点偏差超限（Δpos=%.3f m / %.2f m, Δyaw=%.1f° / %.1f°），'
+                    '回退至 LIO 锚点'
+                    % (pos_diff, self.imu_max_pos_diff,
+                       math.degrees(yaw_diff), math.degrees(self.imu_max_yaw_diff)))
+        elif self.imu_odom_topic and imu_fresh and not ekf_fuse_ok:
+            if now - self._last_ekf_fuse_warn >= 2.0:
+                self._last_ekf_fuse_warn = now
+                age_s = ('%.2f s' % lio_age) if lio_age is not None else '未收到'
+                self.get_logger().warn(
+                    'EKF 熔断：主锚点 %s 断流/超时（%s >= %.2f s），禁止采用 IMU 递推'
+                    % (self.odom_topic or 'disabled', age_s, self.ekf_fuse_timeout))
+
+        if lio_ok:
+            self.pose_source = 'lio'
             return self.odom_pose
+
         tf = self._lookup(self.output_frame, self.base_frame)
         if tf is None:
-            now = time.monotonic()
+            self.pose_source = 'none'
             if now - self._last_no_tf_warn > 5.0:
                 self._last_no_tf_warn = now
                 self.get_logger().warn(
-                    '拿不到 TF %s -> %s，暂不发当前位置帧'
+                    '拿不到有效里程计或 TF %s -> %s，暂不发当前位置帧'
                     '（先起 LIO/重定位，确认 tf 树连通）'
                     % (self.output_frame, self.base_frame))
             return None
         t = tf.transform.translation
         yaw = yaw_from_quat(tf.transform.rotation)
+        self.pose_source = 'tf'
         return (t.x, t.y, yaw)
 
     # --------------------------------------------------------------- 目标点
@@ -413,10 +499,9 @@ class McuBridge(Node):
         wire_ts = ('(%.2f, %.2f, %.1f°)'
                    % (wire_t[0], wire_t[1], math.degrees(wire_t[2]))) if wire_t else 'NONE'
         msg = String()
-        src = 'odom_topic' if self.odom_topic else 'tf'
         msg.data = ('cur=%s tgt=%s | wire cur=%s tgt=%s | src=%s '
                     'frame[y_sign=%+d yaw_sign=%+d mount=%.1f°] %s %s'
-                    % (cur_s, tgt_s, wire_cs, wire_ts, src,
+                    % (cur_s, tgt_s, wire_cs, wire_ts, self.pose_source,
                        int(self.y_sign), int(self.yaw_sign),
                        math.degrees(self.mount_yaw),
                        'port_open=%s' % self.link.is_open,

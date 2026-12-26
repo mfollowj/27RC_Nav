@@ -458,12 +458,14 @@ void LIVMapper::handleVIO()
 
   vio_manager->processFrame(LidarMeasures.measures.back().img, _pv_list, voxelmap_manager->voxel_map_, LidarMeasures.last_lio_update_time - _first_lidar_time);
 
-  if (imu_prop_enable) 
+  if (imu_prop_enable && LidarMeasures.last_lio_update_time > 0.0) 
   {
-    ekf_finish_once = true;
+    std::lock_guard<std::mutex> lock(mtx_buffer_imu_prop);
     latest_ekf_state = _state;
     latest_ekf_time = LidarMeasures.last_lio_update_time;
     state_update_flg = true;
+    imu_prop_need_ekf_ = false;
+    ekf_finish_once = true;
   }
 
   // int size_sub_map = vio_manager->visual_sub_map_cur.size();
@@ -573,9 +575,17 @@ void LIVMapper::handleLIO()
     _state.rot_end = Eigen::Matrix3d::Identity();
     _state.vel_end.setZero();
     state_propagat = _state;
-    latest_ekf_state = _state;
-    latest_ekf_time = LidarMeasures.last_lio_update_time;
-    ekf_finish_once = false;
+    {
+      std::lock_guard<std::mutex> lock(mtx_buffer_imu_prop);
+      latest_ekf_state = _state;
+      latest_ekf_time = LidarMeasures.last_lio_update_time;
+      ekf_finish_once = false;
+      state_update_flg = false;
+      imu_prop_need_ekf_ = true;
+      prop_imu_buffer.clear();
+      new_imu = false;
+      last_t_from_lidar_end_time_ = 0.0;
+    }
     if (need_map_reinit)
     {
       RCLCPP_WARN(this->node->get_logger(),
@@ -682,14 +692,15 @@ void LIVMapper::handleLIO()
 
 
   //=======================IMU 推断/触发标志============================//
-  if (imu_prop_enable) //如果启用 IMU 推断
+  if (imu_prop_enable && LidarMeasures.last_lio_update_time > 0.0) //如果启用 IMU 推断
   {
-    ekf_finish_once = true;//EKF是扩展卡尔曼滤波器（Extended Kalman Filter）的缩写。
-                          //这里的 ekf_finish_once 标志表示 EKF 已经至少完成过一次更新。
+    std::lock_guard<std::mutex> lock(mtx_buffer_imu_prop);
     latest_ekf_state = _state;//将当前状态保存为最新的 EKF 状态。
     latest_ekf_time = LidarMeasures.last_lio_update_time;//将当前时间保存为最新的 EKF 时间。
     state_update_flg = true;//设置状态更新标志，通知 IMU 推断线程有新的状态可用。
-  }//如果开启 IMU 推断，则将 EKF 完成标志与最新状态/时间记录下来，供另一个线程（imu_prop_callback）使用。
+    imu_prop_need_ekf_ = false;
+    ekf_finish_once = true;//这里的 ekf_finish_once 标志表示 EKF 已经至少完成过一次更新。
+  }//如果开启 IMU 推断，则将 EKF 完成标志与最新状态/时间记录下来，供 imu_prop_callback 使用。
   //imu推断是指利用IMU数据在两个LIDAR帧之间进行状态估计的过程。
 
 
@@ -926,6 +937,7 @@ void LIVMapper::run(rclcpp::Node::SharedPtr &node)
 void LIVMapper::prop_imu_once(StatesGroup &imu_prop_state, const double dt, V3D acc_avr, V3D angvel_avr)
 {
   double mean_acc_norm = p_imu->IMU_mean_acc_norm;
+  if (!std::isfinite(mean_acc_norm) || mean_acc_norm < 1e-6) { return; }
   acc_avr = acc_avr * G_m_s2 / mean_acc_norm - imu_prop_state.bias_a;
   angvel_avr -= imu_prop_state.bias_g;
 
@@ -945,55 +957,116 @@ void LIVMapper::prop_imu_once(StatesGroup &imu_prop_state, const double dt, V3D 
 
 void LIVMapper::imu_prop_callback()
 {
-  if (p_imu->imu_need_init || !new_imu || !ekf_finish_once ) { return; }
+  if (!imu_prop_enable || p_imu == nullptr || p_imu->imu_need_init) { return; }
   /*『GT』*/
   if (locate_in_prior_map && !initial_pose_received)
   {
     return;
   }
   /*『GT』*/
-  mtx_buffer_imu_prop.lock();
-  new_imu = false; // 控制 propagate 频率和 IMU 频率一致
-  if (imu_prop_enable && !prop_imu_buffer.empty())
+
+  nav_msgs::msg::Odometry odom_to_pub;
+  bool should_publish = false;
   {
-    static double last_t_from_lidar_end_time = 0;
+    std::lock_guard<std::mutex> lock(mtx_buffer_imu_prop);
+    if (!new_imu || !ekf_finish_once || imu_prop_need_ekf_) { return; }
+    new_imu = false; // 控制 propagate 频率和 IMU 频率一致
+    if (prop_imu_buffer.empty()) { return; }
+
+    const double newest_imu_time = stamp2Sec(newest_imu.header.stamp);
+    const double ekf_age = newest_imu_time - latest_ekf_time;
+    // EKF 新鲜度门控：防止 LIO 卡顿/停更或时间跳变时盲算漂飞
+    if (ekf_age > 0.35 || ekf_age < -0.5)
+    {
+      state_update_flg = false;
+      imu_prop_need_ekf_ = true;
+      RCLCPP_WARN_THROTTLE(
+          this->node->get_logger(), *this->node->get_clock(), 2000,
+          "[imu_prop] EKF anchor stale/invalid (dt=%.3f s), pause /LIVO2/imu_propagate until next EKF update",
+          ekf_age);
+      return;
+    }
+
+    constexpr double kMaxPropDt = 0.2;
+    bool dt_fault = false;
+
     if (state_update_flg)
     {
       imu_propagate = latest_ekf_state;
       // drop all useless imu pkg
-      while ((!prop_imu_buffer.empty() && stamp2Sec(prop_imu_buffer.front().header.stamp) < latest_ekf_time))
+      while (!prop_imu_buffer.empty() && stamp2Sec(prop_imu_buffer.front().header.stamp) < latest_ekf_time)
       {
         prop_imu_buffer.pop_front();
       }
-      last_t_from_lidar_end_time = 0;
-      for (int i = 0; i < prop_imu_buffer.size(); i++)
+      last_t_from_lidar_end_time_ = 0.0;
+      for (size_t i = 0; i < prop_imu_buffer.size(); i++)
       {
-        double t_from_lidar_end_time = stamp2Sec(prop_imu_buffer[i].header.stamp) - latest_ekf_time;
-        double dt = t_from_lidar_end_time - last_t_from_lidar_end_time;
-        // cout << "prop dt" << dt << ", " << t_from_lidar_end_time << ", " << last_t_from_lidar_end_time << endl;
+        const double t_from_lidar_end_time = stamp2Sec(prop_imu_buffer[i].header.stamp) - latest_ekf_time;
+        const double dt = t_from_lidar_end_time - last_t_from_lidar_end_time_;
+        if (dt <= 0.0)
+        {
+          continue;
+        }
+        if (dt > kMaxPropDt)
+        {
+          RCLCPP_WARN_THROTTLE(
+              this->node->get_logger(), *this->node->get_clock(), 2000,
+              "[imu_prop] Abnormal step dt=%.3f s (> %.2f s) in catch-up, waiting for next EKF update",
+              dt, kMaxPropDt);
+          imu_prop_need_ekf_ = true;
+          dt_fault = true;
+          break;
+        }
         V3D acc_imu(prop_imu_buffer[i].linear_acceleration.x, prop_imu_buffer[i].linear_acceleration.y, prop_imu_buffer[i].linear_acceleration.z);
         V3D omg_imu(prop_imu_buffer[i].angular_velocity.x, prop_imu_buffer[i].angular_velocity.y, prop_imu_buffer[i].angular_velocity.z);
         prop_imu_once(imu_propagate, dt, acc_imu, omg_imu);
-        last_t_from_lidar_end_time = t_from_lidar_end_time;
+        last_t_from_lidar_end_time_ = t_from_lidar_end_time;
       }
       state_update_flg = false;
     }
     else
     {
-      V3D acc_imu(newest_imu.linear_acceleration.x, newest_imu.linear_acceleration.y, newest_imu.linear_acceleration.z);
-      V3D omg_imu(newest_imu.angular_velocity.x, newest_imu.angular_velocity.y, newest_imu.angular_velocity.z);
-      double t_from_lidar_end_time = stamp2Sec(newest_imu.header.stamp) - latest_ekf_time;
-      double dt = t_from_lidar_end_time - last_t_from_lidar_end_time;
-      prop_imu_once(imu_propagate, dt, acc_imu, omg_imu);
-      last_t_from_lidar_end_time = t_from_lidar_end_time;
+      const double t_from_lidar_end_time = newest_imu_time - latest_ekf_time;
+      const double dt = t_from_lidar_end_time - last_t_from_lidar_end_time_;
+      if (dt > kMaxPropDt)
+      {
+        RCLCPP_WARN_THROTTLE(
+            this->node->get_logger(), *this->node->get_clock(), 2000,
+            "[imu_prop] Abnormal step dt=%.3f s (> %.2f s), waiting for next EKF update",
+            dt, kMaxPropDt);
+        imu_prop_need_ekf_ = true;
+        dt_fault = true;
+      }
+      else if (dt <= 0.0)
+      {
+        return;
+      }
+      else
+      {
+        V3D acc_imu(newest_imu.linear_acceleration.x, newest_imu.linear_acceleration.y, newest_imu.linear_acceleration.z);
+        V3D omg_imu(newest_imu.angular_velocity.x, newest_imu.angular_velocity.y, newest_imu.angular_velocity.z);
+        prop_imu_once(imu_propagate, dt, acc_imu, omg_imu);
+        last_t_from_lidar_end_time_ = t_from_lidar_end_time;
+      }
     }
 
-    V3D posi, vel_i;
-    Eigen::Quaterniond q;
-    posi = imu_propagate.pos_end;
-    vel_i = imu_propagate.vel_end;
-    q = Eigen::Quaterniond(imu_propagate.rot_end);
-    imu_prop_odom.header.frame_id = "world";
+    if (dt_fault) { return; }
+
+    const V3D posi = imu_propagate.pos_end;
+    const V3D vel_i = imu_propagate.vel_end;
+    Eigen::Quaterniond q(imu_propagate.rot_end);
+    q.normalize();
+    if (!posi.allFinite() || !vel_i.allFinite() || !q.coeffs().allFinite())
+    {
+      RCLCPP_WARN_THROTTLE(
+          this->node->get_logger(), *this->node->get_clock(), 2000,
+          "[imu_prop] Non-finite propagated state detected, waiting for next EKF update");
+      imu_prop_need_ekf_ = true;
+      return;
+    }
+
+    imu_prop_odom.header.frame_id = initial_frame;
+    imu_prop_odom.child_frame_id = odom_frame;
     imu_prop_odom.header.stamp = newest_imu.header.stamp;
     imu_prop_odom.pose.pose.position.x = posi.x();
     imu_prop_odom.pose.pose.position.y = posi.y();
@@ -1005,9 +1078,14 @@ void LIVMapper::imu_prop_callback()
     imu_prop_odom.twist.twist.linear.x = vel_i.x();
     imu_prop_odom.twist.twist.linear.y = vel_i.y();
     imu_prop_odom.twist.twist.linear.z = vel_i.z();
-    pubImuPropOdom->publish(imu_prop_odom);
+    odom_to_pub = imu_prop_odom;
+    should_publish = true;
   }
-  mtx_buffer_imu_prop.unlock();
+
+  if (should_publish)
+  {
+    pubImuPropOdom->publish(odom_to_pub);
+  }
 }
 
 void LIVMapper::transformLidar(const Eigen::Matrix3d rot, const Eigen::Vector3d t, const PointCloudXYZI::Ptr &input_cloud, PointCloudXYZI::Ptr &trans_cloud)
@@ -1305,10 +1383,13 @@ void LIVMapper::imu_cbk(const sensor_msgs::msg::Imu::ConstSharedPtr &msg_in)
     mtx_buffer.unlock();
     if (imu_prop_enable)
     {
-      mtx_buffer_imu_prop.lock();
+      std::lock_guard<std::mutex> lock(mtx_buffer_imu_prop);
       prop_imu_buffer.clear();
       new_imu = false;
-      mtx_buffer_imu_prop.unlock();
+      state_update_flg = false;
+      imu_prop_need_ekf_ = true;
+      ekf_finish_once = false;
+      last_t_from_lidar_end_time_ = 0.0;
     }
     sig_buffer.notify_all();
     return;
@@ -1321,11 +1402,18 @@ void LIVMapper::imu_cbk(const sensor_msgs::msg::Imu::ConstSharedPtr &msg_in)
   mtx_buffer.unlock();
   if (imu_prop_enable)
   {
-    mtx_buffer_imu_prop.lock();
-    if (imu_prop_enable && !p_imu->imu_need_init) { prop_imu_buffer.push_back(*msg); }
+    std::lock_guard<std::mutex> lock(mtx_buffer_imu_prop);
+    if (!p_imu->imu_need_init)
+    {
+      prop_imu_buffer.push_back(*msg);
+      constexpr size_t kMaxPropImuBuffer = 400; // ~2 s @ 200 Hz，防 LIO 停更时无界增长
+      while (prop_imu_buffer.size() > kMaxPropImuBuffer)
+      {
+        prop_imu_buffer.pop_front();
+      }
+    }
     newest_imu = *msg;
     new_imu = true;
-    mtx_buffer_imu_prop.unlock();
   }
   sig_buffer.notify_all();
 }

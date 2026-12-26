@@ -137,7 +137,7 @@
       sliding_thresh: 8.0
 
     uav:
-      imu_rate_odom: false
+      imu_rate_odom: true                  # 开启 200 Hz IMU 递推（/LIVO2/imu_propagate），配合 mcu_bridge 50 Hz 平滑 0x01 使用
       gravity_align_en: true               # 起始静止 1~2 s 再动，重力对齐才准
 
     publish:
